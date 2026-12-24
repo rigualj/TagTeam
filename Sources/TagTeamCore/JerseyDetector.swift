@@ -151,12 +151,26 @@ public final class JerseyDetector: Sendable {
             }
 
             if let match = bestMatch, match.confidence >= config.minConfidence {
+                let sampledColor = sampleDominantJerseyColor(
+                    in: uprightImage,
+                    aroundTextBox: match.textBoxInFullImage,
+                    fallbackTorso: croppedTorso
+                )
+                // If CLI/API caller passed explicit teamJerseyColors in config, filter here;
+                // GUI keeps teamJerseyColors empty during scan so users can toggle & tune color filtering instantaneously!
+                if !config.teamJerseyColors.isEmpty,
+                   let sampledColor,
+                   !sampledColor.matches(anyOf: config.teamJerseyColors, tolerance: config.jerseyColorTolerance) {
+                    continue
+                }
+
                 rawDetections.append(JerseyDetection(
                     number: match.number,
                     confidence: match.confidence,
                     personBox: candidate.personBox,
                     torsoBox: candidate.torsoBox,
                     textBox: match.textBoxInFullImage,
+                    jerseyColor: sampledColor,
                     sharpnessScore: sharpness,
                     isPrimarySubject: false,
                     source: match.source
@@ -1018,7 +1032,71 @@ public final class JerseyDetector: Sendable {
         return nil
     }
 
-    // MARK: - Sharpness, Deduplication & Ranking Helpers
+    // MARK: - Jersey Fabric Color Sampling, Sharpness, Deduplication & Ranking Helpers
+
+    /// Samples the dominant jersey fabric sRGB color from a tight ring immediately surrounding the recognized
+    /// jersey number (`textBox`) in `fullImage`—guaranteeing pure shirt fabric even if the outer torso crop
+    /// includes gym walls, bleachers, or shorts.
+    private func sampleDominantJerseyColor(
+        in fullImage: CGImage,
+        aroundTextBox textBox: NormalizedRect,
+        fallbackTorso: CGImage
+    ) -> JerseyColor? {
+        // Expand around the recognized digit box by ~0.75x on each side to capture surrounding shirt fabric
+        let padX = max(textBox.width * 0.85, textBox.height * 0.55)
+        let padY = max(textBox.height * 0.65, textBox.width * 0.45)
+        let ringRect = NormalizedRect(
+            x: max(0.0, textBox.x - padX),
+            y: max(0.0, textBox.y - padY),
+            width: min(1.0, textBox.width + padX * 2.0),
+            height: min(1.0, textBox.height + padY * 2.0)
+        )
+        let cropRect = ringRect.toPixelRect(imageWidth: fullImage.width, imageHeight: fullImage.height)
+        let patch = (cropRect.width >= 10 && cropRect.height >= 10 ? fullImage.cropping(to: cropRect) : nil) ?? fallbackTorso
+
+        let sampleW = 48
+        let sampleH = 48
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        var rgba = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(patch, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+
+        // Sample the outer fabric ring (avoiding the digit ink in the dead center of the patch!)
+        var rs: [UInt8] = []
+        var gs: [UInt8] = []
+        var bs: [UInt8] = []
+        rs.reserveCapacity(1400)
+        gs.reserveCapacity(1400)
+        bs.reserveCapacity(1400)
+
+        for y in 4..<44 {
+            for x in 4..<44 {
+                let inDigitCore = (x >= 14 && x < 34 && y >= 14 && y < 34)
+                if inDigitCore { continue }
+                let i = (y * sampleW + x) * 4
+                rs.append(rgba[i])
+                gs.append(rgba[i + 1])
+                bs.append(rgba[i + 2])
+            }
+        }
+        guard !rs.isEmpty else { return nil }
+        rs.sort()
+        gs.sort()
+        bs.sort()
+        let mid = rs.count / 2
+        return JerseyColor(red: rs[mid], green: gs[mid], blue: bs[mid])
+    }
 
     private func computeSharpnessScore(of image: CGImage) -> Double {
         let targetW = min(image.width, 160)

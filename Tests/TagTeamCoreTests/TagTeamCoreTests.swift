@@ -34,6 +34,27 @@ struct TagTeamCoreTests {
         #expect(JerseyNumberParser.extractFromOCRCandidate("MIZUNO") == nil)
     }
 
+    @Test("JerseyColor perceptual gym distance matches same team across shadows and rejects opposing teams")
+    func perceptualJerseyColorMatching() {
+        let kokoroBright = JerseyColor(red: 145, green: 195, blue: 225) // Bright light blue (#4)
+        let kokoroShadow = JerseyColor(red: 78, green: 112, blue: 136)  // Shadowed light blue (#9)
+        let opponentMaroon = JerseyColor(red: 112, green: 34, blue: 44) // Opponent maroon (#2)
+        let opponentPurple = JerseyColor(red: 72, green: 45, blue: 112) // Opponent purple (#1)
+        let farCourtPink = JerseyColor(red: 235, green: 115, blue: 165) // Far-court pink (#13)
+        let whiteLibero = JerseyColor(red: 242, green: 242, blue: 244)
+        let blackOpponent = JerseyColor(red: 22, green: 22, blue: 26)
+
+        // Bright vs shadowed same-team jersey must match at Balanced tolerance (28)
+        #expect(kokoroShadow.matches(anyOf: [kokoroBright], tolerance: 28.0))
+        // Opposing teams must be cleanly rejected
+        #expect(!opponentMaroon.matches(anyOf: [kokoroBright], tolerance: 28.0))
+        #expect(!opponentPurple.matches(anyOf: [kokoroBright], tolerance: 28.0))
+        #expect(!farCourtPink.matches(anyOf: [kokoroBright], tolerance: 28.0))
+        // White Libero + Powder Blue team matches Libero while rejecting black opponent
+        #expect(whiteLibero.matches(anyOf: [kokoroBright, whiteLibero], tolerance: 28.0))
+        #expect(!blackOpponent.matches(anyOf: [kokoroBright, whiteLibero], tolerance: 28.0))
+    }
+
     @Test("MetadataTagger losslessly injects IPTC keywords while preserving existing keywords and camera EXIF")
     func losslessIPTCMergeAndXMP() throws {
         let tempDir = FileManager.default.temporaryDirectory

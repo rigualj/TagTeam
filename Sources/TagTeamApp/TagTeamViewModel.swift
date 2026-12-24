@@ -31,6 +31,11 @@ private struct PersistedTagTeamPreferences: Codable {
     var minConfidence: Double
     var minPlayerHeightFraction: Double
     var minSharpness: Double?
+    var teamColorFilterEnabled: Bool?
+    var primaryTeamColor: JerseyColor?
+    var liberoColorEnabled: Bool?
+    var liberoTeamColor: JerseyColor?
+    var jerseyColorTolerance: Double?
     var enableEnhancedSecondPass: Bool
     var includeAllImageFormats: Bool
     var skipExisting: Bool
@@ -87,6 +92,21 @@ final class TagTeamViewModel {
         didSet { savePreferences() }
     }
     var minSharpness: Double = 0.0 {
+        didSet { savePreferences() }
+    }
+    var teamColorFilterEnabled: Bool = false {
+        didSet { savePreferences() }
+    }
+    var primaryTeamColor: JerseyColor = JerseyColor(red: 132, green: 188, blue: 220) {
+        didSet { savePreferences() }
+    }
+    var liberoColorEnabled: Bool = false {
+        didSet { savePreferences() }
+    }
+    var liberoTeamColor: JerseyColor = JerseyColor(red: 245, green: 245, blue: 245) {
+        didSet { savePreferences() }
+    }
+    var jerseyColorTolerance: Double = 28.0 {
         didSet { savePreferences() }
     }
     var enableEnhancedSecondPass: Bool = true {
@@ -148,6 +168,21 @@ final class TagTeamViewModel {
         if let savedSharp = prefs.minSharpness {
             minSharpness = savedSharp
         }
+        if let savedColorEnabled = prefs.teamColorFilterEnabled {
+            teamColorFilterEnabled = savedColorEnabled
+        }
+        if let savedPrimaryColor = prefs.primaryTeamColor {
+            primaryTeamColor = savedPrimaryColor
+        }
+        if let savedLiberoEnabled = prefs.liberoColorEnabled {
+            liberoColorEnabled = savedLiberoEnabled
+        }
+        if let savedLiberoColor = prefs.liberoTeamColor {
+            liberoTeamColor = savedLiberoColor
+        }
+        if let savedTolerance = prefs.jerseyColorTolerance {
+            jerseyColorTolerance = savedTolerance
+        }
         enableEnhancedSecondPass = prefs.enableEnhancedSecondPass
         includeAllImageFormats = prefs.includeAllImageFormats
         skipExisting = prefs.skipExisting
@@ -166,6 +201,11 @@ final class TagTeamViewModel {
             minConfidence: minConfidence,
             minPlayerHeightFraction: minPlayerHeightFraction,
             minSharpness: minSharpness,
+            teamColorFilterEnabled: teamColorFilterEnabled,
+            primaryTeamColor: primaryTeamColor,
+            liberoColorEnabled: liberoColorEnabled,
+            liberoTeamColor: liberoTeamColor,
+            jerseyColorTolerance: jerseyColorTolerance,
             enableEnhancedSecondPass: enableEnhancedSecondPass,
             includeAllImageFormats: includeAllImageFormats,
             skipExisting: skipExisting,
@@ -179,6 +219,31 @@ final class TagTeamViewModel {
 
     // MARK: - Derived Properties
 
+    var activeTeamColors: [JerseyColor] {
+        guard teamColorFilterEnabled else { return [] }
+        return liberoColorEnabled ? [primaryTeamColor, liberoTeamColor] : [primaryTeamColor]
+    }
+
+    /// Config used during Vision scanning: leaves roster, team colors, and multi-player policy unfiltered
+    /// so toggling/adjusting them in the UI updates all photos instantaneously with zero re-scanning!
+    var analysisConfig: TagTeamConfig {
+        TagTeamConfig(
+            folderPrefix: folderPrefix,
+            minConfidence: minConfidence,
+            minPlayerHeightFraction: minPlayerHeightFraction,
+            minSharpness: minSharpness,
+            rosterFilter: [],
+            teamJerseyColors: [],
+            jerseyColorTolerance: jerseyColorTolerance,
+            multiPlayerPolicy: .allDetectedPlayers,
+            fileTransferMode: fileTransferMode,
+            metadataPolicy: metadataPolicy,
+            includeAllImageFormats: includeAllImageFormats,
+            skipExisting: skipExisting,
+            enableEnhancedSecondPass: enableEnhancedSecondPass
+        )
+    }
+
     var currentConfig: TagTeamConfig {
         TagTeamConfig(
             folderPrefix: folderPrefix,
@@ -186,6 +251,8 @@ final class TagTeamViewModel {
             minPlayerHeightFraction: minPlayerHeightFraction,
             minSharpness: minSharpness,
             rosterFilter: JerseyNumberParser.parseRoster(rosterText),
+            teamJerseyColors: activeTeamColors,
+            jerseyColorTolerance: jerseyColorTolerance,
             multiPlayerPolicy: multiPlayerPolicy,
             fileTransferMode: fileTransferMode,
             metadataPolicy: metadataPolicy,
@@ -195,12 +262,79 @@ final class TagTeamViewModel {
         )
     }
 
+    /// Applies live Team/Libero Jersey Color filter, Team Roster filter, and Primary-Only policy
+    /// instantaneously on top of the cached Vision scan results (always keeping manual tags intact).
+    func effectiveResult(for url: URL) -> PhotoAnalysisResult? {
+        guard let raw = resultsByURL[url] else { return nil }
+        let roster = JerseyNumberParser.parseRoster(rosterText)
+        let colors = activeTeamColors
+        let tol = jerseyColorTolerance
+
+        var filtered = raw.detections.filter { det in
+            if det.source == .manual { return true }
+            if !roster.isEmpty && !roster.contains(det.number) {
+                return false
+            }
+            if !colors.isEmpty, let jc = det.jerseyColor {
+                if !jc.matches(anyOf: colors, tolerance: tol) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        // Re-rank primary subject among remaining detections
+        for idx in filtered.indices {
+            filtered[idx].isPrimarySubject = false
+        }
+        if !filtered.isEmpty {
+            let bestIdx = filtered.indices.max { lhsIdx, rhsIdx in
+                let a = filtered[lhsIdx]
+                let b = filtered[rhsIdx]
+                let aScore = a.sharpnessScore * 0.55 + min(1.0, sqrt(a.personBox?.area ?? 0.01) * 2.2) * 0.30 + a.confidence * 0.15
+                let bScore = b.sharpnessScore * 0.55 + min(1.0, sqrt(b.personBox?.area ?? 0.01) * 2.2) * 0.30 + b.confidence * 0.15
+                return aScore < bScore
+            }
+            if let bestIdx {
+                filtered[bestIdx].isPrimarySubject = true
+            }
+        }
+
+        if multiPlayerPolicy == .primarySubjectOnly {
+            let manuals = filtered.filter { $0.source == .manual }
+            if let primary = filtered.first(where: \.isPrimarySubject) {
+                var kept = [primary]
+                for m in manuals where m.id != primary.id {
+                    kept.append(m)
+                }
+                filtered = kept
+            }
+        }
+
+        filtered.sort { lhs, rhs in
+            if lhs.isPrimarySubject != rhs.isPrimarySubject {
+                return lhs.isPrimarySubject
+            }
+            return JerseyNumberParser.compareNumbers(lhs.number, rhs.number)
+        }
+
+        return PhotoAnalysisResult(
+            sourceURL: raw.sourceURL,
+            imageWidth: raw.imageWidth,
+            imageHeight: raw.imageHeight,
+            detectedPlayerCount: raw.detectedPlayerCount,
+            detections: filtered,
+            durationSeconds: raw.durationSeconds,
+            errorDescription: raw.errorDescription
+        )
+    }
+
     var parsedRosterCount: Int {
         JerseyNumberParser.parseRoster(rosterText).count
     }
 
     var orderedResults: [PhotoAnalysisResult] {
-        imageURLs.compactMap { resultsByURL[$0] }
+        imageURLs.compactMap { effectiveResult(for: $0) }
     }
 
     var matchedPhotoCount: Int {
@@ -229,20 +363,64 @@ final class TagTeamViewModel {
         case .all:
             return imageURLs
         case .matched:
-            return imageURLs.filter { resultsByURL[$0]?.hasDetections == true }
+            return imageURLs.filter { effectiveResult(for: $0)?.hasDetections == true }
         case .undetected:
             return imageURLs.filter {
-                guard let res = resultsByURL[$0] else { return false }
+                guard let res = effectiveResult(for: $0) else { return false }
                 return !res.hasDetections
             }
         case .jersey(let num):
-            return imageURLs.filter { resultsByURL[$0]?.uniqueNumbers.contains(num) == true }
+            return imageURLs.filter { effectiveResult(for: $0)?.uniqueNumbers.contains(num) == true }
         }
     }
 
     var selectedResult: PhotoAnalysisResult? {
         guard let url = selectedPhotoURL else { return nil }
-        return resultsByURL[url]
+        return effectiveResult(for: url)
+    }
+
+    func setPrimaryTeamColor(from color: JerseyColor) {
+        primaryTeamColor = color
+        teamColorFilterEnabled = true
+    }
+
+    func setLiberoTeamColor(from color: JerseyColor) {
+        liberoTeamColor = color
+        liberoColorEnabled = true
+        teamColorFilterEnabled = true
+    }
+
+    var colorToleranceLabel: String {
+        if jerseyColorTolerance <= 21 { return "Strict (\(Int(round(jerseyColorTolerance))))" }
+        if jerseyColorTolerance <= 33 { return "Balanced (\(Int(round(jerseyColorTolerance))))" }
+        return "Wide (\(Int(round(jerseyColorTolerance))))"
+    }
+
+    var swiftUIPrimaryTeamColor: Color {
+        get { swiftUIColor(from: primaryTeamColor) }
+        set { primaryTeamColor = jerseyColor(from: newValue) }
+    }
+
+    var swiftUILiberoTeamColor: Color {
+        get { swiftUIColor(from: liberoTeamColor) }
+        set { liberoTeamColor = jerseyColor(from: newValue) }
+    }
+
+    private func swiftUIColor(from jc: JerseyColor) -> Color {
+        Color(
+            red: Double(jc.red) / 255.0,
+            green: Double(jc.green) / 255.0,
+            blue: Double(jc.blue) / 255.0
+        )
+    }
+
+    private func jerseyColor(from color: Color) -> JerseyColor {
+        let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.systemBlue
+        return JerseyColor(
+            red: UInt8(min(max(Int((ns.redComponent * 255.0).rounded()), 0), 255)),
+            green: UInt8(min(max(Int((ns.greenComponent * 255.0).rounded()), 0), 255)),
+            blue: UInt8(min(max(Int((ns.blueComponent * 255.0).rounded()), 0), 255))
+        )
     }
 
     // MARK: - Keyboard Arrow Navigation
@@ -408,7 +586,7 @@ final class TagTeamViewModel {
         analyzeTotal = imageURLs.count
         currentFileName = ""
 
-        let config = currentConfig
+        let config = analysisConfig
         let files = imageURLs
         let batchSorter = sorter
 

@@ -79,6 +79,27 @@ struct TagTeamCLI {
                 let val = try nextValue(for: arg)
                 config.rosterFilter = JerseyNumberParser.parseRoster(val)
 
+            case "--team-color":
+                let val = try nextValue(for: arg)
+                guard let color = JerseyColor(parsing: val) else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Use a color name (lightblue, navy, red, maroon, purple, white, black) or #RRGGBB.")
+                }
+                config.teamJerseyColors.append(color)
+
+            case "--libero-color":
+                let val = try nextValue(for: arg)
+                guard let color = JerseyColor(parsing: val) else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Use a color name or #RRGGBB.")
+                }
+                config.teamJerseyColors.append(color)
+
+            case "--color-tolerance":
+                let val = try nextValue(for: arg)
+                guard let num = Double(val), num >= 12.0, num <= 50.0 else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Expected 12–50 (default 28).")
+                }
+                config.jerseyColorTolerance = num
+
             case "--prefix":
                 config.folderPrefix = try nextValue(for: arg)
 
@@ -199,6 +220,10 @@ struct TagTeamCLI {
                 let list = cmd.config.rosterFilter.sorted(by: JerseyNumberParser.compareNumbers).joined(separator: ", ")
                 print("  Roster   : \(list)")
             }
+            if !cmd.config.teamJerseyColors.isEmpty {
+                let list = cmd.config.teamJerseyColors.map(\.hexString).joined(separator: ", ")
+                print("  Colors   : \(list) (tolerance: \(Int(round(cmd.config.jerseyColorTolerance))))")
+            }
             print("")
         }
 
@@ -288,6 +313,9 @@ struct TagTeamCLI {
 
         OPTIONS:
           -r, --roster <list>        Optional comma-separated team jersey roster (e.g. "2,4,7,12,15")
+              --team-color <color>   Filter to your team's jersey color (name or #RRGGBB; repeatable)
+              --libero-color <color> Add a contrasting Libero jersey color to keep alongside --team-color
+              --color-tolerance <n>  Perceptual color tolerance 12–50 (default: 28 Balanced)
               --prefix <name>        Subfolder prefix (default: "jersey_" -> jersey_12/)
           -m, --mode <copy|move>     copy (safe APFS clone, default) or move matched files
               --primary-only         Sort only by the largest/sharpest detected player

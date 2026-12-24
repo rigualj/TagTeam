@@ -75,6 +75,95 @@ public enum DetectionSource: String, Sendable, Codable, Equatable, Hashable {
     }
 }
 
+/// Dominant sRGB jersey fabric color sampled from a player's torso, with gym-lighting-aware CIE Lab distance.
+public struct JerseyColor: Sendable, Codable, Equatable, Hashable {
+    public var red: UInt8
+    public var green: UInt8
+    public var blue: UInt8
+
+    public init(red: UInt8, green: UInt8, blue: UInt8) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+    }
+
+    public var hexString: String {
+        String(format: "#%02X%02X%02X", red, green, blue)
+    }
+
+    public init?(parsing raw: String) {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+            .lowercased()
+        switch cleaned {
+        case "white": self.init(red: 245, green: 245, blue: 245); return
+        case "black": self.init(red: 22, green: 22, blue: 26); return
+        case "navy": self.init(red: 25, green: 42, blue: 86); return
+        case "blue", "royal": self.init(red: 36, green: 102, blue: 205); return
+        case "lightblue", "sky", "powder": self.init(red: 132, green: 188, blue: 220); return
+        case "red": self.init(red: 200, green: 36, blue: 42); return
+        case "maroon": self.init(red: 112, green: 34, blue: 44); return
+        case "purple": self.init(red: 82, green: 46, blue: 122); return
+        case "pink": self.init(red: 230, green: 105, blue: 158); return
+        case "green": self.init(red: 34, green: 132, blue: 72); return
+        case "yellow", "gold": self.init(red: 235, green: 196, blue: 46); return
+        case "orange": self.init(red: 232, green: 112, blue: 32); return
+        default: break
+        }
+        guard cleaned.count == 6, let val = UInt32(cleaned, radix: 16) else { return nil }
+        self.init(
+            red: UInt8((val >> 16) & 0xFF),
+            green: UInt8((val >> 8) & 0xFF),
+            blue: UInt8(val & 0xFF)
+        )
+    }
+
+    /// Converts sRGB (0...255) to perceptual CIE L*a*b* (D65).
+    public func toLab() -> (l: Double, a: Double, b: Double) {
+        func linearize(_ c: UInt8) -> Double {
+            let v = Double(c) / 255.0
+            return v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        }
+        let r = linearize(red)
+        let g = linearize(green)
+        let b = linearize(blue)
+
+        let x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047
+        let y = (r * 0.2126729 + g * 0.7151522 + b * 0.0721750) / 1.00000
+        let z = (r * 0.0193339 + g * 0.1191920 + b * 0.9503041) / 1.08883
+
+        func f(_ t: Double) -> Double {
+            t > 0.008856 ? cbrt(t) : (7.787 * t + 16.0 / 116.0)
+        }
+        let fx = f(x), fy = f(y), fz = f(z)
+        return (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+    }
+
+    /// Indoor-gym-aware perceptual color distance.
+    /// Tolerates lighting/shadow brightness shifts on chromatic jerseys while strictly separating
+    /// different hues (e.g. powder blue vs maroon/purple/pink) and white vs black liberos.
+    public func gymDistance(to other: JerseyColor) -> Double {
+        let c1 = toLab()
+        let c2 = other.toLab()
+        let chroma1 = hypot(c1.a, c1.b)
+        let chroma2 = hypot(c2.a, c2.b)
+
+        // When both colors have real saturation (not white/gray/black), down-weight lightness shifts from gym shadows
+        let bothChromatic = (chroma1 >= 12.0 && chroma2 >= 12.0)
+        let lWeight = bothChromatic ? 0.52 : 0.95
+
+        let dl = (c1.l - c2.l) * lWeight
+        let da = c1.a - c2.a
+        let db = c1.b - c2.b
+        return sqrt(dl * dl + da * da + db * db)
+    }
+
+    public func matches(anyOf targets: [JerseyColor], tolerance: Double) -> Bool {
+        guard !targets.isEmpty else { return true }
+        return targets.contains { gymDistance(to: $0) <= tolerance }
+    }
+}
+
 /// A single detected jersey number on a player inside a photo.
 public struct JerseyDetection: Sendable, Codable, Equatable, Hashable, Identifiable {
     public let id: UUID
@@ -88,6 +177,8 @@ public struct JerseyDetection: Sendable, Codable, Equatable, Hashable, Identifia
     public var torsoBox: NormalizedRect?
     /// Exact recognized digit box in top-left normalized coordinates.
     public var textBox: NormalizedRect?
+    /// Dominant jersey fabric color sampled from the player's torso (used for instant Team/Libero color filtering).
+    public var jerseyColor: JerseyColor?
     /// Relative focus/edge-sharpness score of the torso crop (`0.0 ... 1.0+`).
     public var sharpnessScore: Double
     /// True for the largest/sharpest subject in the photo.
@@ -101,6 +192,7 @@ public struct JerseyDetection: Sendable, Codable, Equatable, Hashable, Identifia
         personBox: NormalizedRect? = nil,
         torsoBox: NormalizedRect? = nil,
         textBox: NormalizedRect? = nil,
+        jerseyColor: JerseyColor? = nil,
         sharpnessScore: Double = 0.0,
         isPrimarySubject: Bool = false,
         source: DetectionSource = .poseTorsoOCR
@@ -111,6 +203,7 @@ public struct JerseyDetection: Sendable, Codable, Equatable, Hashable, Identifia
         self.personBox = personBox
         self.torsoBox = torsoBox
         self.textBox = textBox
+        self.jerseyColor = jerseyColor
         self.sharpnessScore = max(0.0, sharpnessScore)
         self.isPrimarySubject = isPrimarySubject
         self.source = source
@@ -256,6 +349,10 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
     public var minSharpness: Double
     /// Optional roster whitelist (e.g. `["2", "4", "7", "12", "15"]`). When empty, accepts any valid jersey number (`0`, `00`, `1...99`).
     public var rosterFilter: Set<String>
+    /// Optional team jersey colors to keep (e.g. primary team color + optional Libero contrasting color). Empty = allow all jersey colors.
+    public var teamJerseyColors: [JerseyColor]
+    /// Perceptual CIE Lab gym distance threshold (`12 ... 50`, default `28` Balanced).
+    public var jerseyColorTolerance: Double
     public var multiPlayerPolicy: MultiPlayerPolicy
     public var fileTransferMode: FileTransferMode
     public var metadataPolicy: MetadataTagPolicy
@@ -272,6 +369,8 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
         minPlayerHeightFraction: Double = 0.09,
         minSharpness: Double = 0.0,
         rosterFilter: Set<String> = [],
+        teamJerseyColors: [JerseyColor] = [],
+        jerseyColorTolerance: Double = 28.0,
         multiPlayerPolicy: MultiPlayerPolicy = .allDetectedPlayers,
         fileTransferMode: FileTransferMode = .copyClone,
         metadataPolicy: MetadataTagPolicy = .embedLosslessIPTCAndEXIF,
@@ -284,6 +383,8 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
         self.minPlayerHeightFraction = min(max(minPlayerHeightFraction, 0.04), 0.40)
         self.minSharpness = min(max(minSharpness, 0.0), 0.60)
         self.rosterFilter = rosterFilter
+        self.teamJerseyColors = teamJerseyColors
+        self.jerseyColorTolerance = min(max(jerseyColorTolerance, 12.0), 50.0)
         self.multiPlayerPolicy = multiPlayerPolicy
         self.fileTransferMode = fileTransferMode
         self.metadataPolicy = metadataPolicy

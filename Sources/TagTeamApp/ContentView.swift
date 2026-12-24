@@ -135,10 +135,73 @@ struct ContentView: View {
                 TextField("e.g. 2, 4, 7, 11, 12, 15, 22", text: $viewModel.rosterText)
                     .textFieldStyle(.roundedBorder)
                     .font(.subheadline.monospaced())
-                Text("Leave empty to detect any jersey (0–99), or enter your team's roster to ignore opponents & gym signs. Re-analyze after changing.")
+                Text("Leave empty for any jersey (0–99), or enter your roster to filter live (no re-scan needed).")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+
+            // Team + Optional Libero Jersey Color Filter (instant live filtering!)
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(isOn: $viewModel.teamColorFilterEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Filter by Team Jersey Color")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Ignore opposing teams automatically (updates live)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                if viewModel.teamColorFilterEnabled {
+                    HStack {
+                        Text("Primary Team")
+                            .font(.caption)
+                        Spacer()
+                        Text(viewModel.primaryTeamColor.hexString)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        ColorPicker("", selection: $viewModel.swiftUIPrimaryTeamColor, supportsOpacity: false)
+                            .labelsHidden()
+                    }
+
+                    HStack {
+                        Toggle("Libero / 2nd Color", isOn: $viewModel.liberoColorEnabled)
+                            .font(.caption)
+                        Spacer()
+                        if viewModel.liberoColorEnabled {
+                            Text(viewModel.liberoTeamColor.hexString)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                            ColorPicker("", selection: $viewModel.swiftUILiberoTeamColor, supportsOpacity: false)
+                                .labelsHidden()
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("Color Tolerance")
+                                .font(.caption)
+                            Spacer()
+                            Text(viewModel.colorToleranceLabel)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $viewModel.jerseyColorTolerance, in: 14...46, step: 1)
+                    }
+                }
+
+                Text("Tip: Click any detected jersey chip below the photo to sample your team or libero color in 1 click.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(10)
+            .background(
+                viewModel.teamColorFilterEnabled
+                    ? Color.teal.opacity(0.10)
+                    : Color.primary.opacity(0.04),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("Multi-Player Shots")
@@ -594,25 +657,68 @@ struct ContentView: View {
                 Divider()
                     .frame(height: 16)
 
-                let numbers = viewModel.selectedResult?.uniqueNumbers ?? []
-                if numbers.isEmpty {
-                    Text("Undetected (will stay untouched)")
+                let detections = viewModel.selectedResult?.detections ?? []
+                if detections.isEmpty {
+                    Text(viewModel.teamColorFilterEnabled
+                         ? "No matching team jerseys (filtered or undetected)"
+                         : "Undetected (will stay untouched)")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else {
                     HStack(spacing: 6) {
-                        ForEach(numbers, id: \.self) { num in
+                        ForEach(detections) { det in
                             HStack(spacing: 4) {
-                                Text("\(viewModel.currentConfig.sanitizedFolderPrefix)\(num)")
-                                    .font(.caption.weight(.semibold).monospaced())
+                                if let jc = det.jerseyColor {
+                                    Menu {
+                                        Button {
+                                            viewModel.setPrimaryTeamColor(from: jc)
+                                        } label: {
+                                            Label("Set as My Team Color (\(jc.hexString))", systemImage: "tshirt.fill")
+                                        }
+
+                                        Button {
+                                            viewModel.setLiberoTeamColor(from: jc)
+                                        } label: {
+                                            Label("Set as Libero / 2nd Color (\(jc.hexString))", systemImage: "tshirt")
+                                        }
+
+                                        Divider()
+
+                                        Button(role: .destructive) {
+                                            viewModel.removeJerseyNumber(det.number, from: url)
+                                        } label: {
+                                            Label("Remove #\(det.number) from Photo", systemImage: "xmark.circle")
+                                        }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Circle()
+                                                .fill(Color(
+                                                    red: Double(jc.red) / 255.0,
+                                                    green: Double(jc.green) / 255.0,
+                                                    blue: Double(jc.blue) / 255.0
+                                                ))
+                                                .frame(width: 10, height: 10)
+                                                .overlay(Circle().strokeBorder(Color.white.opacity(0.85), lineWidth: 1))
+                                            Text("\(viewModel.currentConfig.sanitizedFolderPrefix)\(det.number)")
+                                                .font(.caption.weight(.semibold).monospaced())
+                                        }
+                                    }
+                                    .menuStyle(.borderlessButton)
+                                    .fixedSize()
+                                    .help("Click to sample #\(det.number)'s jersey color as your Team or Libero color")
+                                } else {
+                                    Text("\(viewModel.currentConfig.sanitizedFolderPrefix)\(det.number)")
+                                        .font(.caption.weight(.semibold).monospaced())
+                                }
+
                                 Button {
-                                    viewModel.removeJerseyNumber(num, from: url)
+                                    viewModel.removeJerseyNumber(det.number, from: url)
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.caption2)
                                 }
                                 .buttonStyle(.plain)
-                                .help("Remove #\(num) from this photo")
+                                .help("Remove #\(det.number) from this photo")
                             }
                             .foregroundStyle(.white)
                             .padding(.horizontal, 8)
@@ -662,7 +768,7 @@ struct ContentView: View {
                     LazyHStack(spacing: 10) {
                         ForEach(viewModel.filteredURLs, id: \.self) { url in
                             let isSelected = (viewModel.selectedPhotoURL == url)
-                            let res = viewModel.resultsByURL[url]
+                            let res = viewModel.effectiveResult(for: url)
                             let nums = res?.uniqueNumbers ?? []
 
                             VStack(spacing: 3) {
