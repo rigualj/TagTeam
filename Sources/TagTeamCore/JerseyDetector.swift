@@ -8,11 +8,15 @@ import Vision
 ///
 /// Pipeline per image:
 /// 1. Decode upright image (respecting EXIF orientation).
-/// 2. Detect human bounding boxes (`VNDetectHumanRectanglesRequest`) + body pose landmarks (`VNDetectHumanBodyPoseRequest`).
+/// 2. Detect human bounding boxes (`VNDetectHumanRectanglesRequest`) + body pose landmarks (`VNDetectHumanBodyPoseRequest`)
+///    with strict geometry validation so noisy keypoints never span across adjacent players.
 /// 3. Isolate each player's full-resolution chest/back torso crop (with automatic deskew if leaning/diving).
 /// 4. Score focus/sharpness on each torso crop to identify primary vs background players.
-/// 5. Run accurate numeric-filtered OCR (`VNRecognizeTextRequest`, `usesLanguageCorrection = false`),
-///    with an automatic contrast-enhanced second pass for backlit jerseys or volleyball net occlusion.
+/// 5. Run English-locked numeric-filtered OCR (`VNRecognizeTextRequest`, `usesLanguageCorrection = false`,
+///    `automaticallyDetectsLanguage = false`):
+///    - Pass 1: native full-resolution torso crop (fast & accurate for large foreground jerseys).
+///    - Pass 2: 512px white-padded quiet-zone torso crop (dramatically improves recall on standalone 1–2 digit athletic numbers).
+///    - Pass 3 (optional): deterministic local-contrast boosted pass for backlit gyms / dark jerseys / net mesh.
 /// 6. Deduplicate, apply optional team roster filter, and rank the primary subject.
 public final class JerseyDetector: Sendable {
     public init() {}
@@ -23,7 +27,7 @@ public final class JerseyDetector: Sendable {
         let imgW = uprightImage.width
         let imgH = uprightImage.height
 
-        // Build a fast analysis-sized image for Stage 1 (person + pose detection) while keeping full-res for torso crops
+        // Fast analysis-sized image for Stage 1 (person + pose detection) while keeping full-res for torso crops
         let stage1Image = makeStage1AnalysisImage(from: uprightImage, maxLongEdge: 1600)
 
         let candidates = try detectPlayerTorsos(in: stage1Image, minPlayerHeight: config.minPlayerHeightFraction)
@@ -35,7 +39,7 @@ public final class JerseyDetector: Sendable {
             guard let croppedTorso = cropTorsoImage(
                 from: uprightImage,
                 torsoRect: candidate.torsoBox,
-                deskewAngleRadians: candidate.deskewRadians,
+                deskewAngleRadians: 0.0,
                 maxDimension: 960
             ) else {
                 continue
@@ -43,30 +47,89 @@ public final class JerseyDetector: Sendable {
 
             let sharpness = computeSharpnessScore(of: croppedTorso)
 
-            // Pass 1: native full-resolution torso crop OCR
+            // Pass 1: native unrotated full-resolution torso crop OCR
             var bestMatch = runTorsoOCR(
                 on: croppedTorso,
                 torsoBox: candidate.torsoBox,
+                paddingFraction: 0.0,
                 source: candidate.fromPose ? .poseTorsoOCR : .upperBodyOCR,
                 rosterFilter: config.rosterFilter
             )
 
-            // Pass 2: deterministic contrast-enhanced grayscale pass (helps dark jerseys, gym glare, net mesh)
-            if config.enableEnhancedSecondPass,
-               (bestMatch == nil || (bestMatch?.confidence ?? 0) < max(config.minConfidence, 0.62)),
-               let enhanced = makeContrastEnhancedImage(from: croppedTorso) {
-                if let pass2Match = runTorsoOCR(
-                    on: enhanced,
+            // Pass 2: 512px white-padded quiet-zone unrotated crop (unlocks standalone single-digit athletic numbers like "2", "4")
+            if bestMatch == nil || (bestMatch?.confidence ?? 0) < 0.80 {
+                let padFraction: CGFloat = 0.35
+                if let paddedTorso = makePaddedScaledImage(
+                    from: croppedTorso,
+                    targetLongEdge: 512,
+                    paddingFraction: padFraction,
+                    backgroundWhite: 1.0
+                ),
+                   let pass2Match = runTorsoOCR(
+                    on: paddedTorso,
                     torsoBox: candidate.torsoBox,
-                    source: .enhancedTorsoOCR,
+                    paddingFraction: Double(padFraction),
+                    source: candidate.fromPose ? .poseTorsoOCR : .upperBodyOCR,
                     rosterFilter: config.rosterFilter
-                ) {
+                   ) {
                     if let existing = bestMatch {
                         if pass2Match.confidence > existing.confidence {
                             bestMatch = pass2Match
                         }
                     } else {
                         bestMatch = pass2Match
+                    }
+                }
+            }
+
+            // Pass 2b: if player is strongly leaning/diving (>= 22°) and unrotated missed, try deskewed torso crop
+            if bestMatch == nil,
+               abs(candidate.deskewRadians) >= 0.38,
+               let deskewedTorso = cropTorsoImage(
+                from: uprightImage,
+                torsoRect: candidate.torsoBox,
+                deskewAngleRadians: candidate.deskewRadians,
+                maxDimension: 640
+               ),
+               let paddedDeskewed = makePaddedScaledImage(
+                from: deskewedTorso,
+                targetLongEdge: 512,
+                paddingFraction: 0.35,
+                backgroundWhite: 1.0
+               ),
+               let deskewMatch = runTorsoOCR(
+                on: paddedDeskewed,
+                torsoBox: candidate.torsoBox,
+                paddingFraction: 0.35,
+                source: candidate.fromPose ? .poseTorsoOCR : .upperBodyOCR,
+                rosterFilter: config.rosterFilter
+               ) {
+                bestMatch = deskewMatch
+            }
+
+            // Pass 3: deterministic contrast-enhanced grayscale pass (helps dark jerseys, gym glare, net mesh)
+            if config.enableEnhancedSecondPass,
+               (bestMatch == nil || (bestMatch?.confidence ?? 0) < max(config.minConfidence, 0.65)),
+               let enhanced = makeContrastEnhancedImage(from: croppedTorso),
+               let paddedEnhanced = makePaddedScaledImage(
+                from: enhanced,
+                targetLongEdge: 512,
+                paddingFraction: 0.30,
+                backgroundWhite: 1.0
+               ) {
+                if let pass3Match = runTorsoOCR(
+                    on: paddedEnhanced,
+                    torsoBox: candidate.torsoBox,
+                    paddingFraction: 0.30,
+                    source: .enhancedTorsoOCR,
+                    rosterFilter: config.rosterFilter
+                ) {
+                    if let existing = bestMatch {
+                        if pass3Match.confidence > existing.confidence {
+                            bestMatch = pass3Match
+                        }
+                    } else {
+                        bestMatch = pass3Match
                     }
                 }
             }
@@ -156,7 +219,8 @@ public final class JerseyDetector: Sendable {
 
         var poseTorsos: [PoseTorso] = []
         for pose in (poseRequest.results ?? []) {
-            if let pt = extractPoseTorso(from: pose), pt.approxPersonBox.height >= minPlayerHeight * 0.75 {
+            if let pt = extractPoseTorso(from: pose),
+               pt.approxPersonBox.height >= minPlayerHeight * 0.75 {
                 poseTorsos.append(PoseTorso(
                     torsoBox: pt.torsoBox,
                     approxPersonBox: pt.approxPersonBox,
@@ -168,18 +232,23 @@ public final class JerseyDetector: Sendable {
         var candidates: [TorsoCandidate] = []
         var usedPoseIndices: Set<Int> = []
 
-        // Pair each human rectangle with the best overlapping body pose torso
+        // Pair each human rectangle with the best overlapping, geometrically valid body pose torso
         for personBox in humanBoxes {
             var matchedPoseIdx: Int?
             var bestOverlap = 0.0
 
             for (idx, pt) in poseTorsos.enumerated() where !usedPoseIndices.contains(idx) {
+                // Reject poses whose torso box spills far outside this human rectangle (cross-player keypoint noise)
+                guard pt.torsoBox.width <= personBox.width * 1.18,
+                      pt.torsoBox.height <= personBox.height * 0.85 else {
+                    continue
+                }
                 let cx = pt.torsoBox.centerX
                 let cy = pt.torsoBox.centerY
                 let inside = (cx >= personBox.x && cx <= personBox.x + personBox.width &&
                               cy >= personBox.y && cy <= personBox.y + personBox.height)
                 let score = inside ? (0.5 + personBox.iou(with: pt.approxPersonBox)) : personBox.iou(with: pt.approxPersonBox)
-                if score > bestOverlap && score > 0.15 {
+                if score > bestOverlap && score > 0.20 {
                     bestOverlap = score
                     matchedPoseIdx = idx
                 }
@@ -195,7 +264,7 @@ public final class JerseyDetector: Sendable {
                     fromPose: true
                 ))
             } else {
-                // Fallback upper-torso crop inside the detected human bounding box
+                // Clean upper-body fallback crop inside the detected human bounding box
                 let torso = fallbackTorsoBox(from: personBox)
                 candidates.append(TorsoCandidate(
                     personBox: personBox,
@@ -206,15 +275,21 @@ public final class JerseyDetector: Sendable {
             }
         }
 
-        // Also include any pose-detected players missed by human rectangle detector (e.g. partially behind a volleyball net)
+        // Include pose-detected players missed by human rectangle detector (very common in volleyball action shots!)
         for (idx, pt) in poseTorsos.enumerated() where !usedPoseIndices.contains(idx) {
             if pt.torsoBox.height >= minPlayerHeight * 0.35 {
-                candidates.append(TorsoCandidate(
-                    personBox: pt.approxPersonBox,
-                    torsoBox: pt.torsoBox,
-                    deskewRadians: pt.deskewRadians,
-                    fromPose: true
-                ))
+                // Skip if this pose torso is heavily covered by an already-added human box
+                let alreadyCovered = candidates.contains { existing in
+                    existing.torsoBox.iou(with: pt.torsoBox) > 0.45
+                }
+                if !alreadyCovered {
+                    candidates.append(TorsoCandidate(
+                        personBox: pt.approxPersonBox,
+                        torsoBox: pt.torsoBox,
+                        deskewRadians: pt.deskewRadians,
+                        fromPose: true
+                    ))
+                }
             }
         }
 
@@ -232,9 +307,9 @@ public final class JerseyDetector: Sendable {
     ) -> (torsoBox: NormalizedRect, approxPersonBox: NormalizedRect, deskewRadians: Double)? {
         guard let points = try? observation.recognizedPoints(.all) else { return nil }
 
-        func validPoint(_ key: VNHumanBodyPoseObservation.JointName, minConf: Float = 0.28) -> CGPoint? {
+        // Require solid keypoint confidence (>= 0.40) so noisy points don't jump onto neighboring players
+        func validPoint(_ key: VNHumanBodyPoseObservation.JointName, minConf: Float = 0.40) -> CGPoint? {
             guard let pt = points[key], pt.confidence >= minConf else { return nil }
-            // Convert Vision bottom-left (0...1) to top-left (0...1)
             return CGPoint(x: pt.location.x, y: 1.0 - pt.location.y)
         }
 
@@ -252,26 +327,31 @@ public final class JerseyDetector: Sendable {
         let allTorsoPts = upperPts + lowerPts
         guard allTorsoPts.count >= 2 else { return nil }
 
+        // Sanity-check cross-player pose hallucination: reject if shoulder-to-hip span is impossibly wide
         var minX = allTorsoPts.map(\.x).min()!
         var maxX = allTorsoPts.map(\.x).max()!
         var minY = allTorsoPts.map(\.y).min()!
         var maxY = allTorsoPts.map(\.y).max()!
 
         let rawW = maxX - minX
-
-        // If hips were occluded (e.g. behind net or cropped waist-up), estimate torso height from shoulder width
         if lowerPts.isEmpty {
             let shoulderSpan = max(0.06, rawW)
             maxY = min(1.0, minY + shoulderSpan * 1.35)
         }
 
-        let torsoW = max(rawW, (maxY - minY) * 0.55)
-        let torsoH = max(maxY - minY, torsoW * 0.75)
+        let rawSpanH = max(0.02, maxY - minY)
+        // Reject pathological cross-player skeletons spanning > 55% of frame width or extreme aspect ratios
+        if rawW > 0.55 || (rawW > rawSpanH * 2.1 && rawW > 0.25) {
+            return nil
+        }
+
+        let torsoW = max(rawW, rawSpanH * 0.55)
+        let torsoH = max(rawSpanH, torsoW * 0.75)
 
         // Add breathing room around shoulders & waist so large chest/back jersey numbers are never clipped
-        let padX = torsoW * 0.26
+        let padX = torsoW * 0.28
         let padTop = torsoH * 0.16
-        let padBottom = torsoH * 0.20
+        let padBottom = torsoH * 0.18
 
         let cx = (minX + maxX) * 0.5
         minX = max(0.0, cx - torsoW * 0.5 - padX)
@@ -286,14 +366,19 @@ public final class JerseyDetector: Sendable {
             height: Double(max(0.02, maxY - minY))
         )
 
-        // Estimate full person box from all visible keypoints for matching & display
+        // Reject abnormally huge torso boxes caused by stray pose detections
+        if torsoBox.area > 0.42 {
+            return nil
+        }
+
+        // Estimate full person box from high-confidence visible keypoints for clean UI overlay
         let allVisible = points.values
-            .filter { $0.confidence >= 0.25 }
+            .filter { $0.confidence >= 0.40 }
             .map { CGPoint(x: $0.location.x, y: 1.0 - $0.location.y) }
-        let pMinX = max(0.0, (allVisible.map(\.x).min() ?? minX) - 0.03)
-        let pMaxX = min(1.0, (allVisible.map(\.x).max() ?? maxX) + 0.03)
-        let pMinY = max(0.0, (allVisible.map(\.y).min() ?? minY) - 0.05)
-        let pMaxY = min(1.0, (allVisible.map(\.y).max() ?? maxY) + 0.05)
+        let pMinX = max(0.0, min(minX, (allVisible.map(\.x).min() ?? minX) - 0.03))
+        let pMaxX = min(1.0, max(maxX, (allVisible.map(\.x).max() ?? maxX) + 0.03))
+        let pMinY = max(0.0, min(minY, (allVisible.map(\.y).min() ?? minY) - 0.05))
+        let pMaxY = min(1.0, max(maxY, (allVisible.map(\.y).max() ?? maxY) + 0.05))
 
         let approxPersonBox = NormalizedRect(
             x: Double(pMinX),
@@ -302,23 +387,31 @@ public final class JerseyDetector: Sendable {
             height: Double(max(torsoBox.height * 1.4, pMaxY - pMinY))
         )
 
-        // Estimate torso tilt angle from spine vector (neck/shoulder-mid -> hip-mid)
+        // Estimate torso tilt angle ONLY when we have centered spine landmarks (neck or both shoulders + hips/root)
         var deskewRadians = 0.0
-        if !lowerPts.isEmpty {
-            let upperCenter = CGPoint(
-                x: upperPts.map(\.x).reduce(0, +) / CGFloat(upperPts.count),
-                y: upperPts.map(\.y).reduce(0, +) / CGFloat(upperPts.count)
-            )
-            let lowerCenter = CGPoint(
-                x: lowerPts.map(\.x).reduce(0, +) / CGFloat(lowerPts.count),
-                y: lowerPts.map(\.y).reduce(0, +) / CGFloat(lowerPts.count)
-            )
+        let centeredUpper: CGPoint?
+        if let neck {
+            centeredUpper = neck
+        } else if let ls, let rs {
+            centeredUpper = CGPoint(x: (ls.x + rs.x) * 0.5, y: (ls.y + rs.y) * 0.5)
+        } else {
+            centeredUpper = nil
+        }
+        let centeredLower: CGPoint?
+        if let root {
+            centeredLower = root
+        } else if let lh, let rh {
+            centeredLower = CGPoint(x: (lh.x + rh.x) * 0.5, y: (lh.y + rh.y) * 0.5)
+        } else {
+            centeredLower = nil
+        }
+
+        if let upperCenter = centeredUpper, let lowerCenter = centeredLower {
             let dx = Double(lowerCenter.x - upperCenter.x)
             let dy = Double(lowerCenter.y - upperCenter.y)
-            // Upright spine points straight down (dx = 0, dy > 0)
             let tilt = atan2(dx, dy)
-            // Only deskew moderate tilts (12°...55°) like diving/leaning digs without flipping upside-down
-            if abs(tilt) >= 0.21 && abs(tilt) <= 0.96 {
+            // Only deskew genuine diving/leaning tilts (22°...55°)
+            if abs(tilt) >= 0.38 && abs(tilt) <= 0.96 {
                 deskewRadians = tilt
             }
         }
@@ -327,15 +420,15 @@ public final class JerseyDetector: Sendable {
     }
 
     private func fallbackTorsoBox(from personBox: NormalizedRect) -> NormalizedRect {
-        // Chest/back jersey typically occupies vertical 14%..68% and horizontal 8%..92% of the full human box
-        let tx = personBox.x + personBox.width * 0.08
-        let ty = personBox.y + personBox.height * 0.14
-        let tw = personBox.width * 0.84
-        let th = personBox.height * 0.56
+        // Chest/back jersey typically occupies vertical 10%..70% and full width of the detected human box
+        let tx = personBox.x
+        let ty = personBox.y + personBox.height * 0.10
+        let tw = personBox.width
+        let th = personBox.height * 0.60
         return NormalizedRect(x: tx, y: ty, width: tw, height: th)
     }
 
-    // MARK: - Stage 2: Torso Cropping, Deskew & Contrast Enhancement
+    // MARK: - Stage 2: Torso Cropping, Padding, Deskew & Contrast Enhancement
 
     private func cropTorsoImage(
         from fullImage: CGImage,
@@ -399,6 +492,44 @@ public final class JerseyDetector: Sendable {
         return ctx.makeImage() ?? cropped
     }
 
+    /// Scales a torso crop cleanly to `targetLongEdge` and surrounds it with a clean quiet-zone margin,
+    /// which dramatically boosts Apple Vision recall on standalone 1–2 digit athletic numbers.
+    private func makePaddedScaledImage(
+        from image: CGImage,
+        targetLongEdge: Int,
+        paddingFraction: CGFloat,
+        backgroundWhite: CGFloat
+    ) -> CGImage? {
+        let longEdge = max(1, max(image.width, image.height))
+        let scale = Double(targetLongEdge) / Double(longEdge)
+        let iw = max(32, Int((Double(image.width) * scale).rounded()))
+        let ih = max(32, Int((Double(image.height) * scale).rounded()))
+        let padX = Int((CGFloat(iw) * paddingFraction).rounded())
+        let padY = Int((CGFloat(ih) * paddingFraction).rounded())
+        let cw = iw + padX * 2
+        let ch = ih + padY * 2
+
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: cw,
+            height: ch,
+            bitsPerComponent: 8,
+            bytesPerRow: cw * 4,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        ctx.setFillColor(CGColor(colorSpace: cs, components: [backgroundWhite, backgroundWhite, backgroundWhite, 1.0])!)
+        ctx.fill(CGRect(x: 0, y: 0, width: cw, height: ch))
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: padX, y: padY, width: iw, height: ih))
+        return ctx.makeImage()
+    }
+
     /// Deterministic local-contrast stretched grayscale image (auto-levels 2%–98% + subtle edge boost)
     /// to help Vision read low-contrast numbers on dark jerseys or through volleyball nets.
     private func makeContrastEnhancedImage(from torsoImage: CGImage) -> CGImage? {
@@ -421,7 +552,6 @@ public final class JerseyDetector: Sendable {
         }
         ctx.draw(torsoImage, in: CGRect(x: 0, y: 0, width: w, height: h))
 
-        // Build histogram & find 2nd and 98th percentiles for deterministic contrast normalization
         var hist = [Int](repeating: 0, count: 256)
         for p in pixels {
             hist[Int(p)] += 1
@@ -453,7 +583,6 @@ public final class JerseyDetector: Sendable {
         var lut = [UInt8](repeating: 0, count: 256)
         for level in 0..<256 {
             let norm = Double(level - lowVal) / Double(span)
-            // Mild S-curve contrast boost to separate jersey digits from fabric folds
             let clamped = min(max(norm, 0.0), 1.0)
             let curved = clamped * clamped * (3.0 - 2.0 * clamped)
             let blended = clamped * 0.55 + curved * 0.45
@@ -464,7 +593,6 @@ public final class JerseyDetector: Sendable {
             pixels[idx] = lut[Int(pixels[idx])]
         }
 
-        // Mild unsharp boost (3x3 box blur subtract) to sharpen digit edges
         var blurred = [UInt8](repeating: 0, count: w * h)
         pixels.withUnsafeMutableBufferPointer { srcBuf in
             blurred.withUnsafeMutableBufferPointer { dstBuf in
@@ -518,14 +646,16 @@ public final class JerseyDetector: Sendable {
     private func runTorsoOCR(
         on torsoImage: CGImage,
         torsoBox: NormalizedRect,
+        paddingFraction: Double,
         source: DetectionSource,
         rosterFilter: Set<String>
     ) -> TorsoOCRMatch? {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
-        request.minimumTextHeight = 0.08
+        request.automaticallyDetectsLanguage = false
         request.recognitionLanguages = ["en-US"]
+        request.minimumTextHeight = 0.0
 
         let handler = VNImageRequestHandler(cgImage: torsoImage, orientation: .up, options: [:])
         do {
@@ -538,15 +668,23 @@ public final class JerseyDetector: Sendable {
             return nil
         }
 
+        let contentSpan = 1.0 + 2.0 * paddingFraction
         var best: TorsoOCRMatch?
         var bestRank = -1.0
 
         for obs in observations {
-            let localRect = NormalizedRect.fromVision(obs.boundingBox)
-            // Reject tiny noise or ultra-wide banner strips
-            guard localRect.height >= 0.075, localRect.width <= 0.92 else { continue }
+            let rawLocal = NormalizedRect.fromVision(obs.boundingBox)
+            // Un-pad coordinates back into the original torso crop's 0...1 range
+            let localX = (rawLocal.x * contentSpan) - paddingFraction
+            let localY = (rawLocal.y * contentSpan) - paddingFraction
+            let localW = rawLocal.width * contentSpan
+            let localH = rawLocal.height * contentSpan
+            let localRect = NormalizedRect(x: localX, y: localY, width: localW, height: localH)
+
+            // Reject microscopic noise or ultra-wide non-jersey strips
+            guard localRect.height >= 0.045, localRect.width <= 0.94 else { continue }
             let aspect = localRect.width / max(0.001, localRect.height)
-            guard aspect >= 0.22 && aspect <= 3.6 else { continue }
+            guard aspect >= 0.20 && aspect <= 3.8 else { continue }
 
             let candidates = obs.topCandidates(3)
             for (candIndex, cand) in candidates.enumerated() {
@@ -557,13 +695,11 @@ public final class JerseyDetector: Sendable {
                     continue
                 }
 
-                // Slight penalty for 2nd/3rd OCR candidate rank and enhanced pass
                 let rankFactor = candIndex == 0 ? 1.0 : (candIndex == 1 ? 0.90 : 0.82)
                 let passFactor = (source == .enhancedTorsoOCR) ? 0.94 : 1.0
 
-                // Jersey numbers tend to sit near the horizontal center of the torso and have solid height
                 let centerBias = 1.0 - min(0.25, abs(localRect.centerX - 0.5) * 0.45)
-                let sizeScore = min(1.0, localRect.height / 0.22)
+                let sizeScore = min(1.0, localRect.height / 0.18)
 
                 let finalConf = min(1.0, Double(cand.confidence) * parsed.qualityFactor * rankFactor * passFactor)
                 let rankScore = finalConf * (0.65 + 0.20 * sizeScore + 0.15 * centerBias)
@@ -583,7 +719,7 @@ public final class JerseyDetector: Sendable {
                         source: source
                     )
                 }
-                break // Once a top candidate yields a valid jersey number for this box, move on
+                break
             }
         }
 
@@ -592,7 +728,6 @@ public final class JerseyDetector: Sendable {
 
     // MARK: - Sharpness, Deduplication & Ranking Helpers
 
-    /// Fast deterministic edge-gradient focus metric on a downscaled torso crop.
     private func computeSharpnessScore(of image: CGImage) -> Double {
         let targetW = min(image.width, 160)
         let targetH = max(8, Int((Double(image.height) * Double(targetW) / Double(max(1, image.width))).rounded()))
