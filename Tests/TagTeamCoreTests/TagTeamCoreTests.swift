@@ -1,0 +1,189 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import TagTeamCore
+import Testing
+import UniformTypeIdentifiers
+
+@Suite("TagTeam Core Pipeline")
+struct TagTeamCoreTests {
+    @Test("JerseyNumberParser parses rosters, strict digits, OCR lookalikes, and rejects non-jersey text")
+    func parserRules() {
+        #expect(JerseyNumberParser.parseRoster("2, 4, 7, #12 00 15") == Set(["2", "4", "7", "12", "00", "15"]))
+        #expect(JerseyNumberParser.normalizeStrictDigits("00") == "00")
+        #expect(JerseyNumberParser.normalizeStrictDigits("0") == "0")
+        #expect(JerseyNumberParser.normalizeStrictDigits("07") == "7")
+        #expect(JerseyNumberParser.normalizeStrictDigits("99") == "99")
+        #expect(JerseyNumberParser.normalizeStrictDigits("100") == nil)
+
+        // Pure digits
+        #expect(JerseyNumberParser.extractFromOCRCandidate("12")?.number == "12")
+        #expect(JerseyNumberParser.extractFromOCRCandidate(" 1 2 ")?.number == "12")
+        #expect(JerseyNumberParser.extractFromOCRCandidate("#7")?.number == "7")
+
+        // Careful lookalike rescue (only when paired with a real digit)
+        #expect(JerseyNumberParser.extractFromOCRCandidate("1O")?.number == "10")
+        #expect(JerseyNumberParser.extractFromOCRCandidate("l2")?.number == "12")
+
+        // Must reject words, years, 3+ digits, court signs
+        #expect(JerseyNumberParser.extractFromOCRCandidate("GO") == nil)
+        #expect(JerseyNumberParser.extractFromOCRCandidate("IN") == nil)
+        #expect(JerseyNumberParser.extractFromOCRCandidate("II") == nil)
+        #expect(JerseyNumberParser.extractFromOCRCandidate("2026") == nil)
+        #expect(JerseyNumberParser.extractFromOCRCandidate("COURT 4") == nil)
+        #expect(JerseyNumberParser.extractFromOCRCandidate("MIZUNO") == nil)
+    }
+
+    @Test("MetadataTagger losslessly injects IPTC keywords while preserving existing keywords and camera EXIF")
+    func losslessIPTCMergeAndXMP() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TagTeamMetaTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let srcURL = tempDir.appendingPathComponent("volleyball.jpg")
+        try writeSyntheticJPEG(
+            to: srcURL,
+            width: 320,
+            height: 240,
+            existingKeywords: ["ClubVolleyball", "Austin"],
+            cameraModel: "ILCE-6700"
+        )
+
+        let outURL = tempDir.appendingPathComponent("volleyball_tagged.jpg")
+        try MetadataTagger.copyLosslesslyWithJerseyMetadata(
+            from: srcURL,
+            to: outURL,
+            numbers: ["4", "12"],
+            prefix: "jersey_"
+        )
+
+        let keywords = MetadataTagger.readIPTCKeywords(from: outURL)
+        #expect(keywords.contains("ClubVolleyball"))
+        #expect(keywords.contains("Austin"))
+        #expect(keywords.contains("jersey_4"))
+        #expect(keywords.contains("#4"))
+        #expect(keywords.contains("jersey_12"))
+        #expect(keywords.contains("#12"))
+
+        // Verify original camera EXIF/TIFF survived intact
+        let src = try #require(CGImageSourceCreateWithURL(outURL as CFURL, nil))
+        let props = try #require(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
+        let tiff = try #require(props[kCGImagePropertyTIFFDictionary] as? [CFString: Any])
+        #expect((tiff[kCGImagePropertyTIFFModel] as? String) == "ILCE-6700")
+
+        // Verify XMP sidecar generation
+        let xmpURL = try MetadataTagger.writeXMPSidecar(for: outURL, numbers: ["4", "12"])
+        let xmpText = try String(contentsOf: xmpURL, encoding: .utf8)
+        #expect(xmpText.contains("<rdf:li>jersey_12</rdf:li>"))
+        #expect(xmpText.contains("<rdf:li>#4</rdf:li>"))
+    }
+
+    @Test("BatchSorter sorts multi-player shots into every player folder and leaves undetected photos intact")
+    func batchSorterCopyAndMoveModes() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TagTeamSortTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let multiURL = tempDir.appendingPathComponent("action_01.jpg")
+        let undetectedURL = tempDir.appendingPathComponent("bench_02.jpg")
+        try writeSyntheticJPEG(to: multiURL, width: 200, height: 150)
+        try writeSyntheticJPEG(to: undetectedURL, width: 200, height: 150)
+
+        let analyzedResults = [
+            PhotoAnalysisResult(
+                sourceURL: multiURL,
+                imageWidth: 200,
+                imageHeight: 150,
+                detectedPlayerCount: 2,
+                detections: [
+                    JerseyDetection(number: "12", confidence: 0.92, isPrimarySubject: true),
+                    JerseyDetection(number: "4", confidence: 0.85, isPrimarySubject: false)
+                ],
+                durationSeconds: 0.1
+            ),
+            PhotoAnalysisResult(
+                sourceURL: undetectedURL,
+                imageWidth: 200,
+                imageHeight: 150,
+                detectedPlayerCount: 1,
+                detections: [],
+                durationSeconds: 0.1
+            )
+        ]
+
+        let sorter = BatchSorter()
+        var copyConfig = TagTeamConfig()
+        copyConfig.fileTransferMode = .copyClone
+        copyConfig.metadataPolicy = .embedLosslessIPTCAndEXIF
+
+        let copySummary = try await sorter.sortAndTag(
+            results: analyzedResults,
+            in: tempDir,
+            config: copyConfig
+        )
+
+        #expect(copySummary.sortedPhotoCount == 1)
+        #expect(copySummary.totalFilesWritten == 2)
+        #expect(copySummary.undetectedSkippedCount == 1)
+        #expect(copySummary.failedCount == 0)
+
+        let j4File = tempDir.appendingPathComponent("jersey_4/action_01.jpg")
+        let j12File = tempDir.appendingPathComponent("jersey_12/action_01.jpg")
+        #expect(FileManager.default.fileExists(atPath: j4File.path))
+        #expect(FileManager.default.fileExists(atPath: j12File.path))
+        // Copy mode leaves both originals intact
+        #expect(FileManager.default.fileExists(atPath: multiURL.path))
+        #expect(FileManager.default.fileExists(atPath: undetectedURL.path))
+        // Both copies carry full IPTC keywords
+        #expect(MetadataTagger.readIPTCKeywords(from: j4File).contains("jersey_12"))
+        #expect(MetadataTagger.readIPTCKeywords(from: j12File).contains("jersey_4"))
+    }
+
+    // MARK: - Helper
+
+    private func writeSyntheticJPEG(
+        to url: URL,
+        width: Int,
+        height: Int,
+        existingKeywords: [String] = [],
+        cameraModel: String? = nil
+    ) throws {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let bytes = Data(repeating: 140, count: width * height * 4)
+        let cg = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: CGDataProvider(data: bytes as CFData)!,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )!
+
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw TagTeamError.metadataWriteFailed(url, "Could not create test JPEG")
+        }
+
+        var props: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.92
+        ]
+        if !existingKeywords.isEmpty {
+            props[kCGImagePropertyIPTCDictionary] = [
+                kCGImagePropertyIPTCKeywords: existingKeywords
+            ]
+        }
+        if let cameraModel {
+            props[kCGImagePropertyTIFFDictionary] = [
+                kCGImagePropertyTIFFModel: cameraModel
+            ]
+        }
+        CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+    }
+}

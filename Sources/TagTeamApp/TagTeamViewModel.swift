@@ -1,0 +1,589 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import ImageIO
+import Observation
+import SwiftUI
+import TagTeamCore
+
+enum PhotoFilterMode: Equatable, Hashable {
+    case all
+    case matched
+    case undetected
+    case jersey(String)
+
+    var label: String {
+        switch self {
+        case .all: return "All"
+        case .matched: return "Matched"
+        case .undetected: return "Undetected"
+        case .jersey(let num): return "#\(num)"
+        }
+    }
+}
+
+private struct PersistedTagTeamPreferences: Codable {
+    var folderPrefix: String
+    var rosterText: String
+    var multiPlayerPolicy: MultiPlayerPolicy
+    var fileTransferMode: FileTransferMode
+    var metadataPolicy: MetadataTagPolicy
+    var minConfidence: Double
+    var minPlayerHeightFraction: Double
+    var enableEnhancedSecondPass: Bool
+    var includeAllImageFormats: Bool
+    var skipExisting: Bool
+    var showBoundingBoxes: Bool
+    var showTorsoBoxes: Bool
+}
+
+@MainActor
+@Observable
+final class TagTeamViewModel {
+    private static let prefsKey = "TagTeam.Preferences.v1"
+    private var isRestoringPreferences = false
+    @ObservationIgnored private var keyMonitor: Any?
+
+    // Source Folder & Discovered Files
+    var inputFolder: URL?
+    var imageURLs: [URL] = []
+    var resultsByURL: [URL: PhotoAnalysisResult] = [:]
+    var selectedPhotoURL: URL?
+    var filterMode: PhotoFilterMode = .all
+    var isDropTargeted: Bool = false
+
+    // Preview & Thumbnails
+    var previewImage: NSImage?
+    var thumbnails: [URL: NSImage] = [:]
+    var showBoundingBoxes: Bool = true {
+        didSet { savePreferences() }
+    }
+    var showTorsoBoxes: Bool = false {
+        didSet { savePreferences() }
+    }
+    var manualJerseyInput: String = ""
+
+    // Detection & Sorting Configuration
+    var rosterText: String = "" {
+        didSet { savePreferences() }
+    }
+    var folderPrefix: String = "jersey_" {
+        didSet { savePreferences() }
+    }
+    var multiPlayerPolicy: MultiPlayerPolicy = .allDetectedPlayers {
+        didSet { savePreferences() }
+    }
+    var fileTransferMode: FileTransferMode = .copyClone {
+        didSet { savePreferences() }
+    }
+    var metadataPolicy: MetadataTagPolicy = .embedLosslessIPTCAndEXIF {
+        didSet { savePreferences() }
+    }
+    var minConfidence: Double = 0.42 {
+        didSet { savePreferences() }
+    }
+    var minPlayerHeightFraction: Double = 0.09 {
+        didSet { savePreferences() }
+    }
+    var enableEnhancedSecondPass: Bool = true {
+        didSet { savePreferences() }
+    }
+    var includeAllImageFormats: Bool = false {
+        didSet {
+            savePreferences()
+            if !isRestoringPreferences, let folder = inputFolder {
+                loadFolder(folder, autoAnalyze: false)
+            }
+        }
+    }
+    var skipExisting: Bool = false {
+        didSet { savePreferences() }
+    }
+
+    // Progress & Status
+    var isAnalyzing: Bool = false
+    var analyzeCompleted: Int = 0
+    var analyzeTotal: Int = 0
+    var currentFileName: String = ""
+    var hasAnalyzedCurrentFolder: Bool = false
+
+    var isSorting: Bool = false
+    var sortCompleted: Int = 0
+    var sortTotal: Int = 0
+    var lastSortSummary: SortBatchSummary?
+    var errorMessage: String?
+
+    private let sorter = BatchSorter()
+    private var analyzeTask: Task<Void, Never>?
+    private var sortTask: Task<Void, Never>?
+    private var previewTask: Task<Void, Never>?
+    private var thumbnailTask: Task<Void, Never>?
+
+    init() {
+        restorePreferences()
+        installKeyboardMonitor()
+    }
+
+    // MARK: - Persistence
+
+    private func restorePreferences() {
+        guard let data = UserDefaults.standard.data(forKey: Self.prefsKey),
+              let prefs = try? JSONDecoder().decode(PersistedTagTeamPreferences.self, from: data) else {
+            return
+        }
+        isRestoringPreferences = true
+        defer { isRestoringPreferences = false }
+
+        folderPrefix = prefs.folderPrefix
+        rosterText = prefs.rosterText
+        multiPlayerPolicy = prefs.multiPlayerPolicy
+        fileTransferMode = prefs.fileTransferMode
+        metadataPolicy = prefs.metadataPolicy
+        minConfidence = prefs.minConfidence
+        minPlayerHeightFraction = prefs.minPlayerHeightFraction
+        enableEnhancedSecondPass = prefs.enableEnhancedSecondPass
+        includeAllImageFormats = prefs.includeAllImageFormats
+        skipExisting = prefs.skipExisting
+        showBoundingBoxes = prefs.showBoundingBoxes
+        showTorsoBoxes = prefs.showTorsoBoxes
+    }
+
+    private func savePreferences() {
+        guard !isRestoringPreferences else { return }
+        let prefs = PersistedTagTeamPreferences(
+            folderPrefix: folderPrefix,
+            rosterText: rosterText,
+            multiPlayerPolicy: multiPlayerPolicy,
+            fileTransferMode: fileTransferMode,
+            metadataPolicy: metadataPolicy,
+            minConfidence: minConfidence,
+            minPlayerHeightFraction: minPlayerHeightFraction,
+            enableEnhancedSecondPass: enableEnhancedSecondPass,
+            includeAllImageFormats: includeAllImageFormats,
+            skipExisting: skipExisting,
+            showBoundingBoxes: showBoundingBoxes,
+            showTorsoBoxes: showTorsoBoxes
+        )
+        if let data = try? JSONEncoder().encode(prefs) {
+            UserDefaults.standard.set(data, forKey: Self.prefsKey)
+        }
+    }
+
+    // MARK: - Derived Properties
+
+    var currentConfig: TagTeamConfig {
+        TagTeamConfig(
+            folderPrefix: folderPrefix,
+            minConfidence: minConfidence,
+            minPlayerHeightFraction: minPlayerHeightFraction,
+            rosterFilter: JerseyNumberParser.parseRoster(rosterText),
+            multiPlayerPolicy: multiPlayerPolicy,
+            fileTransferMode: fileTransferMode,
+            metadataPolicy: metadataPolicy,
+            includeAllImageFormats: includeAllImageFormats,
+            skipExisting: skipExisting,
+            enableEnhancedSecondPass: enableEnhancedSecondPass
+        )
+    }
+
+    var parsedRosterCount: Int {
+        JerseyNumberParser.parseRoster(rosterText).count
+    }
+
+    var orderedResults: [PhotoAnalysisResult] {
+        imageURLs.compactMap { resultsByURL[$0] }
+    }
+
+    var matchedPhotoCount: Int {
+        orderedResults.filter(\.hasDetections).count
+    }
+
+    var undetectedPhotoCount: Int {
+        max(0, orderedResults.count - matchedPhotoCount)
+    }
+
+    /// Unique detected jersey numbers with their photo counts, sorted naturally (`0, 00, 1, 2, ..., 12`).
+    var jerseySummaryCounts: [(number: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for result in orderedResults {
+            for num in result.uniqueNumbers {
+                counts[num, default: 0] += 1
+            }
+        }
+        return counts.keys
+            .sorted(by: JerseyNumberParser.compareNumbers)
+            .map { ($0, counts[$0] ?? 0) }
+    }
+
+    var filteredURLs: [URL] {
+        switch filterMode {
+        case .all:
+            return imageURLs
+        case .matched:
+            return imageURLs.filter { resultsByURL[$0]?.hasDetections == true }
+        case .undetected:
+            return imageURLs.filter {
+                guard let res = resultsByURL[$0] else { return false }
+                return !res.hasDetections
+            }
+        case .jersey(let num):
+            return imageURLs.filter { resultsByURL[$0]?.uniqueNumbers.contains(num) == true }
+        }
+    }
+
+    var selectedResult: PhotoAnalysisResult? {
+        guard let url = selectedPhotoURL else { return nil }
+        return resultsByURL[url]
+    }
+
+    // MARK: - Keyboard Arrow Navigation
+
+    func resignTextFieldFocus() {
+        NSApp.keyWindow?.makeFirstResponder(nil)
+    }
+
+    private func installKeyboardMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let isEditingText = (NSApp.keyWindow?.firstResponder is NSTextView)
+            if isEditingText {
+                if event.keyCode == 53 { // Escape
+                    self.resignTextFieldFocus()
+                    return nil
+                }
+                return event
+            }
+
+            let disallowed = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard disallowed.isEmpty else { return event }
+
+            switch event.keyCode {
+            case 123: // Left Arrow
+                self.selectPreviousPhoto()
+                return nil
+            case 124: // Right Arrow
+                self.selectNextPhoto()
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    func selectPreviousPhoto() {
+        let list = filteredURLs
+        guard !list.isEmpty else { return }
+        guard let current = selectedPhotoURL, let idx = list.firstIndex(of: current) else {
+            selectPhoto(list[0])
+            return
+        }
+        if idx > 0 {
+            selectPhoto(list[idx - 1])
+        }
+    }
+
+    func selectNextPhoto() {
+        let list = filteredURLs
+        guard !list.isEmpty else { return }
+        guard let current = selectedPhotoURL, let idx = list.firstIndex(of: current) else {
+            selectPhoto(list[0])
+            return
+        }
+        if idx + 1 < list.count {
+            selectPhoto(list[idx + 1])
+        }
+    }
+
+    // MARK: - Folder Loading
+
+    func openFolderPicker() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Sports Photo Folder"
+        panel.message = "Select a folder of sports JPEGs to scan for jersey numbers."
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+
+        if panel.runModal() == .OK, let url = panel.url {
+            loadFolder(url, autoAnalyze: true)
+        }
+    }
+
+    func handleDroppedURLs(_ urls: [URL]) {
+        guard let first = urls.first else { return }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir) {
+            let folderURL = isDir.boolValue ? first : first.deletingLastPathComponent()
+            loadFolder(folderURL, autoAnalyze: true)
+            if !isDir.boolValue {
+                selectPhoto(first)
+            }
+        }
+    }
+
+    func loadFolder(_ folderURL: URL, autoAnalyze: Bool = false) {
+        analyzeTask?.cancel()
+        sortTask?.cancel()
+        isAnalyzing = false
+        isSorting = false
+        errorMessage = nil
+        lastSortSummary = nil
+        hasAnalyzedCurrentFolder = false
+        inputFolder = folderURL
+        resultsByURL.removeAll()
+        thumbnails.removeAll()
+        filterMode = .all
+
+        do {
+            let urls = try sorter.discoverImages(
+                in: folderURL,
+                includeAllImageFormats: includeAllImageFormats
+            )
+            imageURLs = urls
+            selectedPhotoURL = urls.first
+            if urls.isEmpty {
+                previewImage = nil
+                errorMessage = "No matching JPEG files found in \"\(folderURL.lastPathComponent)\"."
+            } else {
+                loadPreview(for: urls[0])
+                loadThumbnails(for: urls)
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(50))
+                    self?.resignTextFieldFocus()
+                }
+                if autoAnalyze {
+                    startAnalysis()
+                }
+            }
+        } catch {
+            imageURLs = []
+            selectedPhotoURL = nil
+            previewImage = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func selectPhoto(_ url: URL) {
+        guard selectedPhotoURL != url else { return }
+        selectedPhotoURL = url
+        loadPreview(for: url)
+    }
+
+    func setFilter(_ mode: PhotoFilterMode) {
+        filterMode = mode
+        let list = filteredURLs
+        if let current = selectedPhotoURL, list.contains(current) {
+            return
+        }
+        if let first = list.first {
+            selectPhoto(first)
+        } else {
+            selectedPhotoURL = nil
+            previewImage = nil
+        }
+    }
+
+    // MARK: - Analysis (Vision Local Scan)
+
+    func startAnalysis() {
+        guard let inputFolder, !imageURLs.isEmpty, !isAnalyzing, !isSorting else { return }
+
+        analyzeTask?.cancel()
+        errorMessage = nil
+        lastSortSummary = nil
+        resultsByURL.removeAll()
+        hasAnalyzedCurrentFolder = false
+        isAnalyzing = true
+        analyzeCompleted = 0
+        analyzeTotal = imageURLs.count
+        currentFileName = ""
+
+        let config = currentConfig
+        let files = imageURLs
+        let batchSorter = sorter
+
+        analyzeTask = Task { @MainActor [weak self] in
+            guard let vm = self else { return }
+            do {
+                let results = try await batchSorter.analyzeFolder(
+                    at: inputFolder,
+                    config: config,
+                    onlyFiles: files
+                ) { [weak vm] progress in
+                    Task { @MainActor in
+                        vm?.analyzeCompleted = progress.completed
+                        vm?.analyzeTotal = progress.total
+                        vm?.currentFileName = progress.currentFileName
+                        vm?.resultsByURL[progress.latestResult.sourceURL] = progress.latestResult
+                    }
+                }
+                for res in results {
+                    vm.resultsByURL[res.sourceURL] = res
+                }
+                vm.isAnalyzing = false
+                vm.hasAnalyzedCurrentFolder = true
+            } catch is CancellationError {
+                vm.isAnalyzing = false
+            } catch {
+                vm.isAnalyzing = false
+                vm.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelAnalysis() {
+        analyzeTask?.cancel()
+        isAnalyzing = false
+    }
+
+    // MARK: - Manual Tag Editing (Review & Fix before Sorting)
+
+    func addManualJerseyNumber() {
+        guard let url = selectedPhotoURL else { return }
+        let parsed = JerseyNumberParser.parseRoster(manualJerseyInput)
+        guard !parsed.isEmpty else { return }
+
+        var result = resultsByURL[url] ?? PhotoAnalysisResult(
+            sourceURL: url,
+            imageWidth: Int(previewImage?.size.width ?? 0),
+            imageHeight: Int(previewImage?.size.height ?? 0),
+            detectedPlayerCount: 0,
+            detections: [],
+            durationSeconds: 0
+        )
+
+        for num in parsed.sorted(by: JerseyNumberParser.compareNumbers) {
+            if !result.uniqueNumbers.contains(num) {
+                result.detections.append(JerseyDetection(
+                    number: num,
+                    confidence: 1.0,
+                    isPrimarySubject: result.detections.isEmpty,
+                    source: .manual
+                ))
+            }
+        }
+
+        resultsByURL[url] = result
+        manualJerseyInput = ""
+        resignTextFieldFocus()
+    }
+
+    func removeJerseyNumber(_ number: String, from url: URL) {
+        guard var result = resultsByURL[url] else { return }
+        result.detections.removeAll { $0.number == number }
+        resultsByURL[url] = result
+    }
+
+    // MARK: - Sort & Tag Execution
+
+    func startSortAndTag() {
+        guard let inputFolder, !orderedResults.isEmpty, !isAnalyzing, !isSorting else { return }
+
+        let resultsToSort = orderedResults
+        let config = currentConfig
+        let batchSorter = sorter
+
+        errorMessage = nil
+        lastSortSummary = nil
+        isSorting = true
+        sortCompleted = 0
+        sortTotal = resultsToSort.count
+        currentFileName = ""
+
+        sortTask = Task { @MainActor [weak self] in
+            guard let vm = self else { return }
+            do {
+                let summary = try await batchSorter.sortAndTag(
+                    results: resultsToSort,
+                    in: inputFolder,
+                    config: config
+                ) { [weak vm] progress in
+                    Task { @MainActor in
+                        vm?.sortCompleted = progress.completed
+                        vm?.sortTotal = progress.total
+                        vm?.currentFileName = progress.currentFileName
+                    }
+                }
+                vm.isSorting = false
+                vm.lastSortSummary = summary
+            } catch is CancellationError {
+                vm.isSorting = false
+            } catch {
+                vm.isSorting = false
+                vm.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelSort() {
+        sortTask?.cancel()
+        isSorting = false
+    }
+
+    func revealOutputInFinder() {
+        if let folders = lastSortSummary?.createdFolders.filter({ FileManager.default.fileExists(atPath: $0.path) }),
+           !folders.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(folders)
+        } else if let inputFolder {
+            NSWorkspace.shared.activateFileViewerSelecting([inputFolder])
+        }
+    }
+
+    func revealPhotoInFinder(_ url: URL) {
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
+
+    // MARK: - Preview & Thumbnail Loading
+
+    private func loadPreview(for url: URL) {
+        previewTask?.cancel()
+        previewTask = Task { [weak self] in
+            let cgPreview: CGImage? = await Task.detached(priority: .userInitiated) {
+                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 1800,
+                    kCGImageSourceCreateThumbnailWithTransform: true
+                ]
+                return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            if let cgPreview {
+                let nsImg = NSImage(cgImage: cgPreview, size: NSSize(width: cgPreview.width, height: cgPreview.height))
+                await MainActor.run {
+                    self?.previewImage = nsImg
+                }
+            }
+        }
+    }
+
+    private func loadThumbnails(for urls: [URL]) {
+        thumbnailTask?.cancel()
+        thumbnailTask = Task { [weak self] in
+            for url in urls.prefix(300) {
+                if Task.isCancelled { break }
+                let cgThumb: CGImage? = await Task.detached(priority: .utility) {
+                    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+                    let opts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 160,
+                        kCGImageSourceCreateThumbnailWithTransform: true
+                    ]
+                    return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+                }.value
+
+                if Task.isCancelled { break }
+                if let cgThumb {
+                    let nsImg = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+                    await MainActor.run {
+                        self?.thumbnails[url] = nsImg
+                    }
+                }
+            }
+        }
+    }
+}

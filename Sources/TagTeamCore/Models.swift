@@ -1,0 +1,472 @@
+import CoreGraphics
+import Foundation
+
+/// Normalized rectangle (`0.0 ... 1.0`) in top-left origin image coordinates (`x: left→right`, `y: top→bottom`)
+/// so SwiftUI overlays, tests, and serialization share one consistent coordinate system.
+public struct NormalizedRect: Sendable, Codable, Equatable, Hashable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = min(max(x, 0.0), 1.0)
+        self.y = min(max(y, 0.0), 1.0)
+        self.width = min(max(width, 0.0), 1.0 - self.x)
+        self.height = min(max(height, 0.0), 1.0 - self.y)
+    }
+
+    /// Converts a Vision bottom-left normalized bounding box into top-left normalized coordinates.
+    public static func fromVision(_ visionRect: CGRect) -> NormalizedRect {
+        NormalizedRect(
+            x: Double(visionRect.origin.x),
+            y: Double(1.0 - visionRect.origin.y - visionRect.size.height),
+            width: Double(visionRect.size.width),
+            height: Double(visionRect.size.height)
+        )
+    }
+
+    public var area: Double { width * height }
+    public var centerX: Double { x + width * 0.5 }
+    public var centerY: Double { y + height * 0.5 }
+
+    public func toPixelRect(imageWidth: Int, imageHeight: Int) -> CGRect {
+        let w = CGFloat(imageWidth)
+        let h = CGFloat(imageHeight)
+        return CGRect(
+            x: (CGFloat(x) * w).rounded(.down),
+            y: (CGFloat(y) * h).rounded(.down),
+            width: max(1, (CGFloat(width) * w).rounded(.up)),
+            height: max(1, (CGFloat(height) * h).rounded(.up))
+        )
+    }
+
+    /// Intersection-over-Union (`0.0 ... 1.0`) for deduplicating overlapping player detections.
+    public func iou(with other: NormalizedRect) -> Double {
+        let interLeft = max(x, other.x)
+        let interTop = max(y, other.y)
+        let interRight = min(x + width, other.x + other.width)
+        let interBottom = min(y + height, other.y + other.height)
+        let interW = max(0.0, interRight - interLeft)
+        let interH = max(0.0, interBottom - interTop)
+        let interArea = interW * interH
+        let unionArea = area + other.area - interArea
+        guard unionArea > 1e-9 else { return 0.0 }
+        return interArea / unionArea
+    }
+}
+
+/// How a jersey number detection was obtained.
+public enum DetectionSource: String, Sendable, Codable, Equatable, Hashable {
+    case poseTorsoOCR = "pose-torso"
+    case upperBodyOCR = "upper-body"
+    case enhancedTorsoOCR = "enhanced-torso"
+    case manual = "manual"
+
+    public var displayName: String {
+        switch self {
+        case .poseTorsoOCR: return "Body Pose + Torso OCR"
+        case .upperBodyOCR: return "Upper-Body OCR"
+        case .enhancedTorsoOCR: return "Enhanced Contrast OCR"
+        case .manual: return "Manual Tag"
+        }
+    }
+}
+
+/// A single detected jersey number on a player inside a photo.
+public struct JerseyDetection: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public let id: UUID
+    /// Normalized jersey number string (e.g. `"2"`, `"12"`, `"0"`, `"00"`).
+    public var number: String
+    /// Combined detection/OCR confidence (`0.0 ... 1.0`).
+    public var confidence: Double
+    /// Full player bounding box in top-left normalized coordinates (nil for manual tags).
+    public var personBox: NormalizedRect?
+    /// Isolated chest/back jersey crop box in top-left normalized coordinates.
+    public var torsoBox: NormalizedRect?
+    /// Exact recognized digit box in top-left normalized coordinates.
+    public var textBox: NormalizedRect?
+    /// Relative focus/edge-sharpness score of the torso crop (`0.0 ... 1.0+`).
+    public var sharpnessScore: Double
+    /// True for the largest/sharpest subject in the photo.
+    public var isPrimarySubject: Bool
+    public var source: DetectionSource
+
+    public init(
+        id: UUID = UUID(),
+        number: String,
+        confidence: Double,
+        personBox: NormalizedRect? = nil,
+        torsoBox: NormalizedRect? = nil,
+        textBox: NormalizedRect? = nil,
+        sharpnessScore: Double = 0.0,
+        isPrimarySubject: Bool = false,
+        source: DetectionSource = .poseTorsoOCR
+    ) {
+        self.id = id
+        self.number = number
+        self.confidence = min(max(confidence, 0.0), 1.0)
+        self.personBox = personBox
+        self.torsoBox = torsoBox
+        self.textBox = textBox
+        self.sharpnessScore = max(0.0, sharpnessScore)
+        self.isPrimarySubject = isPrimarySubject
+        self.source = source
+    }
+}
+
+/// Analysis result for one photo in a sports shoot.
+public struct PhotoAnalysisResult: Sendable, Codable, Equatable, Identifiable {
+    public var id: URL { sourceURL }
+    public let sourceURL: URL
+    public let imageWidth: Int
+    public let imageHeight: Int
+    public let detectedPlayerCount: Int
+    public var detections: [JerseyDetection]
+    public let durationSeconds: Double
+    public let errorDescription: String?
+
+    public init(
+        sourceURL: URL,
+        imageWidth: Int,
+        imageHeight: Int,
+        detectedPlayerCount: Int,
+        detections: [JerseyDetection],
+        durationSeconds: Double,
+        errorDescription: String? = nil
+    ) {
+        self.sourceURL = sourceURL
+        self.imageWidth = imageWidth
+        self.imageHeight = imageHeight
+        self.detectedPlayerCount = detectedPlayerCount
+        self.detections = detections
+        self.durationSeconds = durationSeconds
+        self.errorDescription = errorDescription
+    }
+
+    /// Unique jersey numbers detected in this photo, sorted naturally (0, 00, 1, 2, ..., 12, ...).
+    public var uniqueNumbers: [String] {
+        let set = Set(detections.map(\.number))
+        return set.sorted(by: JerseyNumberParser.compareNumbers)
+    }
+
+    public var hasDetections: Bool {
+        !detections.isEmpty
+    }
+
+    public var highestConfidence: Double {
+        detections.map(\.confidence).max() ?? 0.0
+    }
+
+    public var primaryNumber: String? {
+        detections.first(where: \.isPrimarySubject)?.number ?? detections.max(by: { $0.confidence < $1.confidence })?.number
+    }
+}
+
+/// Whether matched photos are copied (using APFS copy-on-write cloning) or moved into jersey subfolders.
+public enum FileTransferMode: String, Sendable, Codable, CaseIterable, Identifiable, Hashable {
+    case copyClone = "copy"
+    case move = "move"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .copyClone: return "Copy / APFS Clone (Safe)"
+        case .move: return "Move Matched Files"
+        }
+    }
+
+    public static func parse(_ raw: String) -> FileTransferMode? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "copy", "clone", "safe": return .copyClone
+        case "move", "mv": return .move
+        default: return nil
+        }
+    }
+}
+
+/// How multi-player sports shots (e.g. #12 spiking + #4 blocking) are routed to folders.
+public enum MultiPlayerPolicy: String, Sendable, Codable, CaseIterable, Identifiable, Hashable {
+    case allDetectedPlayers = "all"
+    case primarySubjectOnly = "primary"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .allDetectedPlayers: return "Every Detected Player"
+        case .primarySubjectOnly: return "Primary Subject Only"
+        }
+    }
+
+    public static func parse(_ raw: String) -> MultiPlayerPolicy? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "all", "multi", "every": return .allDetectedPlayers
+        case "primary", "main", "single", "sharpest": return .primarySubjectOnly
+        default: return nil
+        }
+    }
+}
+
+/// How detected jersey tags are written into image metadata.
+public enum MetadataTagPolicy: String, Sendable, Codable, CaseIterable, Identifiable, Hashable {
+    /// Losslessly injects IPTC Keywords (`jersey_12`, `#12`) + EXIF UserComment into sorted JPEGs without re-encoding pixels.
+    case embedLosslessIPTCAndEXIF = "iptc"
+    /// Writes standards-compliant `.xmp` sidecar files alongside sorted images (also ideal for future Sony `.ARW` RAW workflows).
+    case xmpSidecarOnly = "xmp"
+    /// Writes both lossless embedded IPTC/EXIF (for JPEGs) and `.xmp` sidecar.
+    case embedAndXMP = "both"
+    /// Leaves image metadata untouched.
+    case none = "none"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .embedLosslessIPTCAndEXIF: return "Lossless IPTC / EXIF Keywords"
+        case .xmpSidecarOnly: return "XMP Sidecar Only (RAW-Ready)"
+        case .embedAndXMP: return "Both Lossless IPTC + XMP Sidecar"
+        case .none: return "None (Folders Only)"
+        }
+    }
+
+    public static func parse(_ raw: String) -> MetadataTagPolicy? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "iptc", "exif", "embed", "embedded": return .embedLosslessIPTCAndEXIF
+        case "xmp", "sidecar": return .xmpSidecarOnly
+        case "both", "all": return .embedAndXMP
+        case "none", "off": return MetadataTagPolicy.none
+        default: return nil
+        }
+    }
+}
+
+/// Complete configuration for analyzing and sorting a sports photo folder.
+public struct TagTeamConfig: Sendable, Codable, Equatable {
+    /// Subfolder prefix inside the source directory (default `"jersey_"` -> `jersey_12/`).
+    public var folderPrefix: String
+    /// Minimum combined confidence (`0.15 ... 0.95`) required to accept an automatic jersey detection.
+    public var minConfidence: Double
+    /// Minimum normalized player height (`0.04 ... 0.40`) to ignore distant spectators and far-court players.
+    public var minPlayerHeightFraction: Double
+    /// Optional roster whitelist (e.g. `["2", "4", "7", "12", "15"]`). When empty, accepts any valid jersey number (`0`, `00`, `1...99`).
+    public var rosterFilter: Set<String>
+    public var multiPlayerPolicy: MultiPlayerPolicy
+    public var fileTransferMode: FileTransferMode
+    public var metadataPolicy: MetadataTagPolicy
+    /// Include PNG, HEIC, and TIFF in addition to JPEG.
+    public var includeAllImageFormats: Bool
+    /// Skip writing to destination subfolder if file already exists there.
+    public var skipExisting: Bool
+    /// When true, runs a second deterministic contrast-boosted OCR pass if the first torso pass finds nothing (helps through volleyball nets).
+    public var enableEnhancedSecondPass: Bool
+
+    public init(
+        folderPrefix: String = "jersey_",
+        minConfidence: Double = 0.42,
+        minPlayerHeightFraction: Double = 0.09,
+        rosterFilter: Set<String> = [],
+        multiPlayerPolicy: MultiPlayerPolicy = .allDetectedPlayers,
+        fileTransferMode: FileTransferMode = .copyClone,
+        metadataPolicy: MetadataTagPolicy = .embedLosslessIPTCAndEXIF,
+        includeAllImageFormats: Bool = false,
+        skipExisting: Bool = false,
+        enableEnhancedSecondPass: Bool = true
+    ) {
+        self.folderPrefix = folderPrefix
+        self.minConfidence = min(max(minConfidence, 0.15), 0.95)
+        self.minPlayerHeightFraction = min(max(minPlayerHeightFraction, 0.04), 0.40)
+        self.rosterFilter = rosterFilter
+        self.multiPlayerPolicy = multiPlayerPolicy
+        self.fileTransferMode = fileTransferMode
+        self.metadataPolicy = metadataPolicy
+        self.includeAllImageFormats = includeAllImageFormats
+        self.skipExisting = skipExisting
+        self.enableEnhancedSecondPass = enableEnhancedSecondPass
+    }
+
+    public var sanitizedFolderPrefix: String {
+        let trimmed = folderPrefix
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        return trimmed.isEmpty ? "jersey_" : trimmed
+    }
+
+    public func subfolderName(for number: String) -> String {
+        "\(sanitizedFolderPrefix)\(number)"
+    }
+}
+
+/// Progress update emitted during folder analysis.
+public struct AnalysisProgress: Sendable {
+    public let completed: Int
+    public let total: Int
+    public let currentFileName: String
+    public let latestResult: PhotoAnalysisResult
+}
+
+/// Progress update emitted during folder sorting & metadata tagging.
+public struct SortProgress: Sendable {
+    public let completed: Int
+    public let total: Int
+    public let currentFileName: String
+}
+
+/// Result of sorting a single photo into one or more jersey subfolders.
+public struct PhotoSortOutcome: Sendable, Equatable {
+    public let sourceURL: URL
+    public let assignedNumbers: [String]
+    public let destinationURLs: [URL]
+    public let skippedUndetected: Bool
+    public let skippedExisting: Bool
+    public let metadataTagged: Bool
+    public let errorDescription: String?
+}
+
+/// Summary of a complete Sort & Tag batch run.
+public struct SortBatchSummary: Sendable, Equatable {
+    public let inputFolder: URL
+    public let outcomes: [PhotoSortOutcome]
+    public let createdFolders: [URL]
+    public let totalDurationSeconds: Double
+
+    public var sortedPhotoCount: Int {
+        outcomes.filter { !$0.skippedUndetected && $0.errorDescription == nil }.count
+    }
+
+    public var totalFilesWritten: Int {
+        outcomes.reduce(0) { $0 + $1.destinationURLs.count }
+    }
+
+    public var undetectedSkippedCount: Int {
+        outcomes.filter(\.skippedUndetected).count
+    }
+
+    public var failedCount: Int {
+        outcomes.filter { $0.errorDescription != nil }.count
+    }
+}
+
+/// Domain errors thrown by TagTeamCore.
+public enum TagTeamError: LocalizedError, Sendable {
+    case inputFolderNotFound(URL)
+    case noMatchingImagesFound(URL)
+    case unreadableImage(URL)
+    case metadataWriteFailed(URL, String)
+    case visionAnalysisFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .inputFolderNotFound(let url):
+            return "Folder not found: \(url.path)"
+        case .noMatchingImagesFound(let url):
+            return "No matching image files found in \(url.lastPathComponent)."
+        case .unreadableImage(let url):
+            return "Could not decode image: \(url.lastPathComponent)"
+        case let .metadataWriteFailed(url, reason):
+            return "Could not write metadata to \(url.lastPathComponent): \(reason)"
+        case .visionAnalysisFailed(let reason):
+            return "Vision analysis failed: \(reason)"
+        }
+    }
+}
+
+/// Strict, deterministic parser & normalizer for sports jersey numbers (`0`, `00`, `1...99`)
+/// and comma/space-separated team rosters.
+public enum JerseyNumberParser {
+    /// Parses a user-entered team roster string like `"2, 4, 7, 12 15 #22"` into normalized numbers.
+    public static func parseRoster(_ raw: String) -> Set<String> {
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;|/#"))
+        let tokens = raw.components(separatedBy: separators)
+        var result: Set<String> = []
+        for token in tokens where !token.isEmpty {
+            if let normalized = normalizeStrictDigits(token) {
+                result.insert(normalized)
+            }
+        }
+        return result
+    }
+
+    /// Strictly normalizes a purely numeric jersey token (`"0"`, `"00"`, `"1"..."99"`).
+    public static func normalizeStrictDigits(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 2 else { return nil }
+        guard trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        if trimmed == "00" { return "00" }
+        if trimmed == "0" { return "0" }
+        guard let value = Int(trimmed), value >= 1, value <= 99 else { return nil }
+        return String(value)
+    }
+
+    /// Parses an OCR candidate string from a player's torso crop.
+    /// Returns `(normalizedNumber, confidenceMultiplier)` or `nil` if the token is not a valid jersey number.
+    public static func extractFromOCRCandidate(_ raw: String) -> (number: String, qualityFactor: Double)? {
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#.,:-_|()[]"))
+        guard !trimmed.isEmpty else { return nil }
+
+        // Reject multi-word text (e.g. "COURT 4", "CLUB VOLLEYBALL", "2026 TOURNAMENT")
+        // unless it's strictly a single short numeric token or a tiny 2-digit number split by a space ("1 2" on wide jersey kerning)
+        let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        if parts.count > 2 {
+            return nil
+        }
+
+        let compact: String
+        let spacingPenalty: Double
+        if parts.count == 2 {
+            // Allow single-digit + single-digit with wide jersey kerning (e.g. "1 2" -> "12")
+            guard parts[0].count == 1, parts[1].count == 1 else { return nil }
+            compact = parts[0] + parts[1]
+            spacingPenalty = 0.88
+        } else {
+            compact = parts[0]
+            spacingPenalty = 1.0
+        }
+
+        guard compact.count >= 1, compact.count <= 2 else { return nil }
+
+        // Fast path: pure ASCII digits (highest confidence)
+        if let strict = normalizeStrictDigits(compact) {
+            return (strict, 1.0 * spacingPenalty)
+        }
+
+        // Careful OCR lookalike rescue ONLY for 2-character tokens that already contain at least one real digit
+        // (e.g. "1O" -> "10", "l2" -> "12", "2I" -> "21", "S4" -> nil — avoids turning letters like "GO"/"IN" into numbers!)
+        guard compact.count == 2 else { return nil }
+        let hasRealDigit = compact.contains { $0.isASCII && $0.isNumber }
+        guard hasRealDigit else { return nil }
+
+        var mapped = ""
+        for ch in compact {
+            if ch.isASCII && ch.isNumber {
+                mapped.append(ch)
+            } else {
+                switch ch {
+                case "O", "o", "D", "Q": mapped.append("0")
+                case "I", "i", "l", "|": mapped.append("1")
+                case "Z", "z": mapped.append("2")
+                case "S", "s": mapped.append("5")
+                case "B": mapped.append("8")
+                default: return nil
+                }
+            }
+        }
+        guard let rescued = normalizeStrictDigits(mapped) else { return nil }
+        return (rescued, 0.84 * spacingPenalty)
+    }
+
+    /// Natural numeric sort order for jersey numbers: `0`, `00`, `1`, `2`, ..., `10`, `12`, ..., `99`.
+    public static func compareNumbers(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return false }
+        let lVal = Int(lhs) ?? Int.max
+        let rVal = Int(rhs) ?? Int.max
+        if lVal != rVal {
+            return lVal < rVal
+        }
+        return lhs.count < rhs.count
+    }
+}

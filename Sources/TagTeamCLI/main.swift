@@ -1,0 +1,312 @@
+import Foundation
+import TagTeamCore
+
+@main
+struct TagTeamCLI {
+    static func main() async {
+        let args = Array(CommandLine.arguments.dropFirst())
+
+        if args.isEmpty || args.contains("-h") || args.contains("--help") {
+            printHelp()
+            return
+        }
+
+        if args.first == "--version" || args.first == "-v" {
+            print("tagteam 1.0.0")
+            return
+        }
+
+        do {
+            let parsed = try parseArguments(args)
+            try await run(parsed)
+        } catch let error as CLIError {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            fputs("Run `tagteam --help` for usage.\n", stderr)
+            exit(2)
+        } catch {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
+    struct ParsedCommand {
+        let inputFolder: URL
+        let onlyFiles: [URL]?
+        let config: TagTeamConfig
+        let dryRun: Bool
+        let jsonOutput: Bool
+        let quiet: Bool
+    }
+
+    enum CLIError: LocalizedError {
+        case missingInput
+        case unknownFlag(String)
+        case missingValue(String)
+        case invalidValue(String, String)
+
+        var errorDescription: String? {
+            switch self {
+            case .missingInput:
+                return "Please specify a folder path or one or more image file paths."
+            case .unknownFlag(let flag):
+                return "Unknown option: \(flag)"
+            case .missingValue(let flag):
+                return "Missing value for option: \(flag)"
+            case let .invalidValue(flag, detail):
+                return "Invalid value for \(flag): \(detail)"
+            }
+        }
+    }
+
+    static func parseArguments(_ args: [String]) throws -> ParsedCommand {
+        var inputPaths: [String] = []
+        var config = TagTeamConfig()
+        var dryRun = false
+        var jsonOutput = false
+        var quiet = false
+
+        var i = 0
+        func nextValue(for flag: String) throws -> String {
+            i += 1
+            guard i < args.count else { throw CLIError.missingValue(flag) }
+            return args[i]
+        }
+
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--roster", "-r":
+                let val = try nextValue(for: arg)
+                config.rosterFilter = JerseyNumberParser.parseRoster(val)
+
+            case "--prefix":
+                config.folderPrefix = try nextValue(for: arg)
+
+            case "--mode", "-m":
+                let val = try nextValue(for: arg)
+                guard let mode = FileTransferMode.parse(val) else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Use copy (default) or move.")
+                }
+                config.fileTransferMode = mode
+
+            case "--primary-only":
+                config.multiPlayerPolicy = .primarySubjectOnly
+
+            case "--multi-player":
+                let val = try nextValue(for: arg)
+                guard let policy = MultiPlayerPolicy.parse(val) else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Use all (default) or primary.")
+                }
+                config.multiPlayerPolicy = policy
+
+            case "--metadata":
+                let val = try nextValue(for: arg)
+                guard let policy = MetadataTagPolicy.parse(val) else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Use iptc (default), xmp, both, or none.")
+                }
+                config.metadataPolicy = policy
+
+            case "--min-confidence", "-c":
+                let val = try nextValue(for: arg)
+                guard let num = Double(val) else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Expected 0.15–0.95 or 15–95.")
+                }
+                let normalized = num > 1.0 ? num / 100.0 : num
+                guard normalized >= 0.15 && normalized <= 0.95 else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Expected 0.15–0.95 or 15–95.")
+                }
+                config.minConfidence = normalized
+
+            case "--min-player-height":
+                let val = try nextValue(for: arg)
+                guard let num = Double(val), num >= 0.04, num <= 0.40 else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Expected 0.04–0.40.")
+                }
+                config.minPlayerHeightFraction = num
+
+            case "--no-enhanced-pass":
+                config.enableEnhancedSecondPass = false
+
+            case "--all-formats":
+                config.includeAllImageFormats = true
+
+            case "--skip-existing":
+                config.skipExisting = true
+
+            case "--dry-run", "--analyze-only":
+                dryRun = true
+
+            case "--json":
+                jsonOutput = true
+
+            case "--quiet":
+                quiet = true
+
+            default:
+                if arg.hasPrefix("-") {
+                    throw CLIError.unknownFlag(arg)
+                } else {
+                    inputPaths.append(arg)
+                }
+            }
+            i += 1
+        }
+
+        guard !inputPaths.isEmpty else {
+            throw CLIError.missingInput
+        }
+
+        let resolvedURLs = inputPaths.map { raw in
+            URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath).standardizedFileURL
+        }
+
+        let inputFolder: URL
+        let onlyFiles: [URL]?
+        if resolvedURLs.count == 1 {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: resolvedURLs[0].path, isDirectory: &isDir), isDir.boolValue {
+                inputFolder = resolvedURLs[0]
+                onlyFiles = nil
+            } else {
+                inputFolder = resolvedURLs[0].deletingLastPathComponent()
+                onlyFiles = resolvedURLs
+            }
+        } else {
+            inputFolder = resolvedURLs[0].deletingLastPathComponent()
+            onlyFiles = resolvedURLs
+        }
+
+        return ParsedCommand(
+            inputFolder: inputFolder,
+            onlyFiles: onlyFiles,
+            config: config,
+            dryRun: dryRun,
+            jsonOutput: jsonOutput,
+            quiet: quiet
+        )
+    }
+
+    static func run(_ cmd: ParsedCommand) async throws {
+        let sorter = BatchSorter()
+
+        if !cmd.quiet && !cmd.jsonOutput {
+            print("TagTeam · Local Sports Jersey Number Analyzer")
+            print("  Source   : \(cmd.inputFolder.path)")
+            print("  Mode     : \(cmd.dryRun ? "Analyze Only (Dry Run)" : cmd.config.fileTransferMode.displayName)")
+            print("  Routing  : \(cmd.config.multiPlayerPolicy.displayName) · prefix '\(cmd.config.sanitizedFolderPrefix)'")
+            print("  Metadata : \(cmd.config.metadataPolicy.displayName)")
+            if !cmd.config.rosterFilter.isEmpty {
+                let list = cmd.config.rosterFilter.sorted(by: JerseyNumberParser.compareNumbers).joined(separator: ", ")
+                print("  Roster   : \(list)")
+            }
+            print("")
+        }
+
+        let results = try await sorter.analyzeFolder(
+            at: cmd.inputFolder,
+            config: cmd.config,
+            onlyFiles: cmd.onlyFiles
+        ) { progress in
+            guard !cmd.quiet && !cmd.jsonOutput else { return }
+            let res = progress.latestResult
+            if let err = res.errorDescription {
+                fputs("  [\(progress.completed)/\(progress.total)] ERROR \(progress.currentFileName): \(err)\n", stderr)
+            } else if res.hasDetections {
+                let tags = res.detections.map { det in
+                    let star = det.isPrimarySubject ? "*" : ""
+                    return "#\(det.number)\(star) (\(Int(round(det.confidence * 100)))%)"
+                }.joined(separator: ", ")
+                print("  [\(progress.completed)/\(progress.total)] \(progress.currentFileName) → \(tags)")
+            } else {
+                print("  [\(progress.completed)/\(progress.total)] \(progress.currentFileName) → (undetected · \(res.detectedPlayerCount) player\(res.detectedPlayerCount == 1 ? "" : "s") scanned)")
+            }
+        }
+
+        if cmd.jsonOutput {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(results)
+            if let text = String(data: data, encoding: .utf8) {
+                print(text)
+            }
+            return
+        }
+
+        let matchedCount = results.filter(\.hasDetections).count
+        let undetectedCount = results.count - matchedCount
+
+        if cmd.dryRun {
+            if !cmd.quiet {
+                var countsByNumber: [String: Int] = [:]
+                for res in results {
+                    for num in res.uniqueNumbers {
+                        countsByNumber[num, default: 0] += 1
+                    }
+                }
+                print("")
+                print("Analysis summary: \(matchedCount)/\(results.count) photos matched (\(undetectedCount) undetected).")
+                for num in countsByNumber.keys.sorted(by: JerseyNumberParser.compareNumbers) {
+                    print("  \(cmd.config.subfolderName(for: num))/ : \(countsByNumber[num] ?? 0) photo(s)")
+                }
+            }
+            return
+        }
+
+        let summary = try await sorter.sortAndTag(
+            results: results,
+            in: cmd.inputFolder,
+            config: cmd.config
+        )
+
+        if !cmd.quiet {
+            print("")
+            print(String(
+                format: "Done in %.2fs — sorted %d photo(s) (%d file(s) across %d jersey folder(s)), %d undetected left intact, %d failed.",
+                summary.totalDurationSeconds,
+                summary.sortedPhotoCount,
+                summary.totalFilesWritten,
+                summary.createdFolders.count,
+                summary.undetectedSkippedCount,
+                summary.failedCount
+            ))
+            for folder in summary.createdFolders {
+                print("  \(folder.path)")
+            }
+        }
+
+        if summary.failedCount > 0 {
+            exit(1)
+        }
+    }
+
+    static func printHelp() {
+        print("""
+        TagTeam — Local macOS sports jersey number analyzer, folder sorter & lossless metadata tagger
+
+        USAGE:
+          tagteam <folder|image...> [options]
+
+        OPTIONS:
+          -r, --roster <list>        Optional comma-separated team jersey roster (e.g. "2,4,7,12,15")
+              --prefix <name>        Subfolder prefix (default: "jersey_" -> jersey_12/)
+          -m, --mode <copy|move>     copy (safe APFS clone, default) or move matched files
+              --primary-only         Sort only by the largest/sharpest detected player
+              --metadata <policy>    iptc (lossless IPTC/EXIF, default), xmp, both, or none
+          -c, --min-confidence <n>   Minimum OCR confidence 0.15–0.95 or 15–95 (default: 0.42)
+              --min-player-height <n> Ignore distant players shorter than fraction of frame (default: 0.09)
+              --no-enhanced-pass     Disable contrast-enhanced second OCR pass
+              --all-formats          Include PNG, HEIC, and TIFF in addition to JPEG
+              --skip-existing        Skip files already present in destination jersey folder
+              --dry-run              Analyze photos and report detected numbers without moving/copying
+              --json                 Output structured JSON detections
+              --quiet                Suppress progress output
+          -v, --version              Show version
+          -h, --help                 Show this help text
+
+        EXAMPLES:
+          tagteam ~/Photos/VolleyballTournament --dry-run
+          tagteam ~/Photos/VolleyballTournament --roster "2,4,7,12,15,22"
+          tagteam ~/Photos/VolleyballTournament --mode copy --metadata iptc
+        """)
+    }
+}
