@@ -60,6 +60,7 @@ public struct NormalizedRect: Sendable, Codable, Equatable, Hashable {
 public enum DetectionSource: String, Sendable, Codable, Equatable, Hashable {
     case poseTorsoOCR = "pose-torso"
     case upperBodyOCR = "upper-body"
+    case anchoredDigitBlob = "digit-blob"
     case enhancedTorsoOCR = "enhanced-torso"
     case manual = "manual"
 
@@ -67,6 +68,7 @@ public enum DetectionSource: String, Sendable, Codable, Equatable, Hashable {
         switch self {
         case .poseTorsoOCR: return "Body Pose + Torso OCR"
         case .upperBodyOCR: return "Upper-Body OCR"
+        case .anchoredDigitBlob: return "Isolated Digit Blob OCR"
         case .enhancedTorsoOCR: return "Enhanced Contrast OCR"
         case .manual: return "Manual Tag"
         }
@@ -250,6 +252,8 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
     public var minConfidence: Double
     /// Minimum normalized player height (`0.04 ... 0.40`) to ignore distant spectators and far-court players.
     public var minPlayerHeightFraction: Double
+    /// Optional minimum torso focus sharpness (`0.0 ... 0.60`, default `0.0` = keep all). Increase to ignore blurry out-of-focus foreground/background players.
+    public var minSharpness: Double
     /// Optional roster whitelist (e.g. `["2", "4", "7", "12", "15"]`). When empty, accepts any valid jersey number (`0`, `00`, `1...99`).
     public var rosterFilter: Set<String>
     public var multiPlayerPolicy: MultiPlayerPolicy
@@ -266,6 +270,7 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
         folderPrefix: String = "jersey_",
         minConfidence: Double = 0.42,
         minPlayerHeightFraction: Double = 0.09,
+        minSharpness: Double = 0.0,
         rosterFilter: Set<String> = [],
         multiPlayerPolicy: MultiPlayerPolicy = .allDetectedPlayers,
         fileTransferMode: FileTransferMode = .copyClone,
@@ -277,6 +282,7 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
         self.folderPrefix = folderPrefix
         self.minConfidence = min(max(minConfidence, 0.15), 0.95)
         self.minPlayerHeightFraction = min(max(minPlayerHeightFraction, 0.04), 0.40)
+        self.minSharpness = min(max(minSharpness, 0.0), 0.60)
         self.rosterFilter = rosterFilter
         self.multiPlayerPolicy = multiPlayerPolicy
         self.fileTransferMode = fileTransferMode

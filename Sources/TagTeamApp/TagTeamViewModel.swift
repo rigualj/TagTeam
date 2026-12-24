@@ -30,6 +30,7 @@ private struct PersistedTagTeamPreferences: Codable {
     var metadataPolicy: MetadataTagPolicy
     var minConfidence: Double
     var minPlayerHeightFraction: Double
+    var minSharpness: Double?
     var enableEnhancedSecondPass: Bool
     var includeAllImageFormats: Bool
     var skipExisting: Bool
@@ -83,6 +84,9 @@ final class TagTeamViewModel {
         didSet { savePreferences() }
     }
     var minPlayerHeightFraction: Double = 0.09 {
+        didSet { savePreferences() }
+    }
+    var minSharpness: Double = 0.0 {
         didSet { savePreferences() }
     }
     var enableEnhancedSecondPass: Bool = true {
@@ -141,6 +145,9 @@ final class TagTeamViewModel {
         metadataPolicy = prefs.metadataPolicy
         minConfidence = prefs.minConfidence
         minPlayerHeightFraction = prefs.minPlayerHeightFraction
+        if let savedSharp = prefs.minSharpness {
+            minSharpness = savedSharp
+        }
         enableEnhancedSecondPass = prefs.enableEnhancedSecondPass
         includeAllImageFormats = prefs.includeAllImageFormats
         skipExisting = prefs.skipExisting
@@ -158,6 +165,7 @@ final class TagTeamViewModel {
             metadataPolicy: metadataPolicy,
             minConfidence: minConfidence,
             minPlayerHeightFraction: minPlayerHeightFraction,
+            minSharpness: minSharpness,
             enableEnhancedSecondPass: enableEnhancedSecondPass,
             includeAllImageFormats: includeAllImageFormats,
             skipExisting: skipExisting,
@@ -176,6 +184,7 @@ final class TagTeamViewModel {
             folderPrefix: folderPrefix,
             minConfidence: minConfidence,
             minPlayerHeightFraction: minPlayerHeightFraction,
+            minSharpness: minSharpness,
             rosterFilter: JerseyNumberParser.parseRoster(rosterText),
             multiPlayerPolicy: multiPlayerPolicy,
             fileTransferMode: fileTransferMode,

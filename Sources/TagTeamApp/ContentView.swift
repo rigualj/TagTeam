@@ -68,7 +68,15 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if viewModel.hasAnalyzedCurrentFolder {
+                    if viewModel.isAnalyzing {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Scanning \(viewModel.analyzeCompleted)/\(max(1, viewModel.analyzeTotal)) · \(viewModel.matchedPhotoCount) matched")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.teal)
+                        }
+                    } else if viewModel.hasAnalyzedCurrentFolder {
                         Text("\(viewModel.matchedPhotoCount) matched · \(viewModel.undetectedPhotoCount) undetected · \(viewModel.jerseySummaryCounts.count) jersey folders")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -172,6 +180,17 @@ struct ContentView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Slider(value: $viewModel.minPlayerHeightFraction, in: 0.05...0.30, step: 0.01)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("Ignore Blurry Players (Min Focus)")
+                            Spacer()
+                            Text(viewModel.minSharpness <= 0.005 ? "Off" : "\(Int(round(viewModel.minSharpness * 100)))%")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $viewModel.minSharpness, in: 0.0...0.45, step: 0.03)
                     }
 
                     Toggle("Contrast-enhanced 2nd pass (nets / dark jerseys)", isOn: $viewModel.enableEnhancedSecondPass)
@@ -360,6 +379,10 @@ struct ContentView: View {
             } else {
                 filterBar
                 Divider()
+                if viewModel.isAnalyzing {
+                    liveScanningBanner
+                    Divider()
+                }
                 previewCanvas
                 Divider()
                 manualTagStrip
@@ -442,6 +465,47 @@ struct ContentView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    private var liveScanningBanner: some View {
+        HStack(spacing: 12) {
+            ProgressView()
+                .controlSize(.small)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("Scanning photos for jersey numbers… \(viewModel.analyzeCompleted)/\(max(1, viewModel.analyzeTotal))")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+
+                    Text("(\(viewModel.matchedPhotoCount) matched so far)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.teal)
+
+                    if !viewModel.currentFileName.isEmpty {
+                        Text("· \(viewModel.currentFileName)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                ProgressView(
+                    value: Double(viewModel.analyzeCompleted),
+                    total: Double(max(1, viewModel.analyzeTotal))
+                )
+                .tint(.teal)
+            }
+
+            Button("Cancel") {
+                viewModel.cancelAnalysis()
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.teal.opacity(0.16))
     }
 
     private var previewCanvas: some View {
