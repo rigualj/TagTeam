@@ -148,13 +148,20 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
 
-            // Team + Optional Libero Jersey Color Filter (instant live filtering!)
+            // Multi-Day Team + Libero Jersey Color Filter (instant live filtering!)
             VStack(alignment: .leading, spacing: 8) {
                 Toggle(isOn: $viewModel.teamColorFilterEnabled) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Filter by Team Jersey Color")
-                            .font(.subheadline.weight(.semibold))
-                        Text("Ignore opposing teams automatically (updates live)")
+                        HStack(spacing: 6) {
+                            Text("Filter by Team Jersey Colors")
+                                .font(.subheadline.weight(.semibold))
+                            if viewModel.teamColorFilterEnabled {
+                                Text("\(viewModel.teamColors.count)")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                        Text("Ignore opposing teams across multi-day jerseys & liberos")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -162,27 +169,39 @@ struct ContentView: View {
                 .toggleStyle(.switch)
 
                 if viewModel.teamColorFilterEnabled {
-                    HStack {
-                        Text("Primary Team")
-                            .font(.caption)
-                        Spacer()
-                        Text(viewModel.primaryTeamColor.hexString)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                        ColorPicker("", selection: $viewModel.swiftUIPrimaryTeamColor, supportsOpacity: false)
-                            .labelsHidden()
-                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(viewModel.teamColors.enumerated()), id: \.offset) { index, jc in
+                            HStack(spacing: 6) {
+                                Text(index == 0 ? "Jersey 1" : "Jersey \(index + 1)")
+                                    .font(.caption)
+                                Spacer()
+                                Text(jc.hexString)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                ColorPicker("", selection: viewModel.bindingForTeamColor(at: index), supportsOpacity: false)
+                                    .labelsHidden()
+                                if viewModel.teamColors.count > 1 {
+                                    Button {
+                                        viewModel.removeTeamColor(at: index)
+                                    } label: {
+                                        Image(systemName: "minus.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Remove Jersey \(index + 1)")
+                                }
+                            }
+                        }
 
-                    HStack {
-                        Toggle("Libero / 2nd Color", isOn: $viewModel.liberoColorEnabled)
-                            .font(.caption)
-                        Spacer()
-                        if viewModel.liberoColorEnabled {
-                            Text(viewModel.liberoTeamColor.hexString)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                            ColorPicker("", selection: $viewModel.swiftUILiberoTeamColor, supportsOpacity: false)
-                                .labelsHidden()
+                        if viewModel.teamColors.count < 6 {
+                            Button {
+                                viewModel.addBlankTeamColor()
+                            } label: {
+                                Label("Add Jersey / Libero Color", systemImage: "plus.circle")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.link)
                         }
                     }
 
@@ -199,7 +218,7 @@ struct ContentView: View {
                     }
                 }
 
-                Text("Tip: Click any detected jersey chip below the photo to sample your team or libero color in 1 click.")
+                Text("Tip: Click any detected or filtered jersey chip below the photo to add its color in 1 click.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -207,6 +226,34 @@ struct ContentView: View {
             .background(
                 viewModel.teamColorFilterEnabled
                     ? Color.teal.opacity(0.10)
+                    : Color.primary.opacity(0.04),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+
+            // Burst Sequence Sync (instant live toggle across EXIF-grouped burst frames!)
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(isOn: $viewModel.burstSyncEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Sync Across Burst Captures")
+                                .font(.subheadline.weight(.semibold))
+                            if viewModel.burstSyncedDetectionCount > 0 {
+                                Text("+\(viewModel.burstSyncedDetectionCount) ↻")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                        Text("Bridges overlapping players across rapid burst frames (updates live)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+            }
+            .padding(10)
+            .background(
+                viewModel.burstSyncEnabled
+                    ? Color.teal.opacity(0.08)
                     : Color.primary.opacity(0.04),
                 in: RoundedRectangle(cornerRadius: 8)
             )
@@ -262,6 +309,18 @@ struct ContentView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Slider(value: $viewModel.minSharpness, in: 0.0...0.45, step: 0.03)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("Burst Sync Window")
+                            Spacer()
+                            Text(String(format: "%.1fs", viewModel.burstWindowSeconds))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $viewModel.burstWindowSeconds, in: 0.4...4.0, step: 0.2)
+                            .disabled(!viewModel.burstSyncEnabled)
                     }
 
                     Toggle("Fast hardware decode (3200px, 3× faster)", isOn: $viewModel.fastDecodeEnabled)
@@ -620,7 +679,7 @@ struct ContentView: View {
                                                     .frame(width: rect.width, height: rect.height)
                                                     .position(x: rect.midX, y: rect.midY)
 
-                                                Text("#\(det.number) · \(Int(round(det.confidence * 100)))%\(det.isPrimarySubject ? " ★" : "")")
+                                                Text("#\(det.number) · \(Int(round(det.confidence * 100)))%\(det.source == .burstPropagated ? " ↻" : "")\(det.isPrimarySubject ? " ★" : "")")
                                                     .font(.caption2.weight(.bold).monospacedDigit())
                                                     .foregroundStyle(.black)
                                                     .padding(.horizontal, 6)
@@ -691,15 +750,15 @@ struct ContentView: View {
                                 if let jc = det.jerseyColor {
                                     Menu {
                                         Button {
-                                            viewModel.setPrimaryTeamColor(from: jc)
+                                            viewModel.addTeamColor(jc)
                                         } label: {
-                                            Label("Set as My Team Color (\(jc.hexString))", systemImage: "tshirt.fill")
+                                            Label("Add to Team Colors (\(jc.hexString))", systemImage: "plus.circle.fill")
                                         }
 
                                         Button {
-                                            viewModel.setLiberoTeamColor(from: jc)
+                                            viewModel.setOnlyTeamColor(jc)
                                         } label: {
-                                            Label("Set as Libero / 2nd Color (\(jc.hexString))", systemImage: "tshirt")
+                                            Label("Filter to Only This Color (\(jc.hexString))", systemImage: "tshirt.fill")
                                         }
 
                                         Divider()
@@ -719,15 +778,17 @@ struct ContentView: View {
                                                 ))
                                                 .frame(width: 10, height: 10)
                                                 .overlay(Circle().strokeBorder(Color.white.opacity(0.85), lineWidth: 1))
-                                            Text("\(viewModel.currentConfig.sanitizedFolderPrefix)\(det.number)")
+                                            Text("\(viewModel.currentConfig.sanitizedFolderPrefix)\(det.number)\(det.source == .burstPropagated ? " ↻" : "")")
                                                 .font(.caption.weight(.semibold).monospaced())
                                         }
                                     }
                                     .menuStyle(.borderlessButton)
                                     .fixedSize()
-                                    .help("Click to sample #\(det.number)'s jersey color as your Team or Libero color")
+                                    .help(det.source == .burstPropagated
+                                          ? "Synced from adjacent burst frame · click to sample #\(det.number)'s jersey color"
+                                          : "Click to sample #\(det.number)'s jersey color as your Team or Libero color")
                                 } else {
-                                    Text("\(viewModel.currentConfig.sanitizedFolderPrefix)\(det.number)")
+                                    Text("\(viewModel.currentConfig.sanitizedFolderPrefix)\(det.number)\(det.source == .burstPropagated ? " ↻" : "")")
                                         .font(.caption.weight(.semibold).monospaced())
                                 }
 
@@ -751,15 +812,15 @@ struct ContentView: View {
                             if let jc = det.jerseyColor {
                                 Menu {
                                     Button {
-                                        viewModel.setPrimaryTeamColor(from: jc)
+                                        viewModel.addTeamColor(jc)
                                     } label: {
-                                        Label("Set as My Team Color (\(jc.hexString))", systemImage: "tshirt.fill")
+                                        Label("Add to Team Colors (\(jc.hexString))", systemImage: "plus.circle.fill")
                                     }
 
                                     Button {
-                                        viewModel.setLiberoTeamColor(from: jc)
+                                        viewModel.setOnlyTeamColor(jc)
                                     } label: {
-                                        Label("Include as Libero / 2nd Color (\(jc.hexString))", systemImage: "tshirt")
+                                        Label("Filter to Only This Color (\(jc.hexString))", systemImage: "tshirt.fill")
                                     }
                                 } label: {
                                     HStack(spacing: 5) {
@@ -870,7 +931,7 @@ struct ContentView: View {
                                             .padding(.vertical, 1)
                                             .background(Color.green, in: Capsule())
                                             .padding(4)
-                                    } else if viewModel.resultsByURL[url]?.hasDetections == true {
+                                    } else if viewModel.hasRawDetections(for: url) {
                                         Image(systemName: "line.3.horizontal.decrease")
                                             .font(.system(size: 9, weight: .bold))
                                             .foregroundStyle(.white)

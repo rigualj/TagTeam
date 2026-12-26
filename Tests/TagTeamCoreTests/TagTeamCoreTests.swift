@@ -224,6 +224,138 @@ struct TagTeamCoreTests {
         #expect(report.contains("=== NO NUMBER FOUND (1 photos) ==="))
     }
 
+    @Test("BurstSyncEngine bidirectionally bridges burst frames and rejects separate plays or mismatched opponent colors")
+    func burstSequenceSync() {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let teamBlue = JerseyColor(red: 72, green: 112, blue: 140)
+        let teamBlueShadow = JerseyColor(red: 58, green: 96, blue: 122)
+        let opponentOrange = JerseyColor(red: 215, green: 92, blue: 32)
+
+        let player1Box = NormalizedRect(x: 0.12, y: 0.20, width: 0.22, height: 0.55)
+        let player1Torso = NormalizedRect(x: 0.15, y: 0.28, width: 0.16, height: 0.24)
+        let player7Box = NormalizedRect(x: 0.58, y: 0.22, width: 0.24, height: 0.56)
+        let player7Torso = NormalizedRect(x: 0.61, y: 0.30, width: 0.18, height: 0.24)
+
+        // Frame 1 (t = 0.0s): OCR reads #7, while #1 is detected as an unidentified same-color player
+        let frame1 = PhotoAnalysisResult(
+            sourceURL: URL(fileURLWithPath: "/tmp/JWW02200.jpg"),
+            imageWidth: 3200,
+            imageHeight: 2133,
+            captureDate: baseDate,
+            detectedPlayerCount: 2,
+            detections: [
+                JerseyDetection(
+                    number: "7",
+                    confidence: 0.90,
+                    personBox: player7Box,
+                    torsoBox: player7Torso,
+                    jerseyColor: teamBlue,
+                    sharpnessScore: 0.72,
+                    isPrimarySubject: true,
+                    source: .poseTorsoOCR
+                )
+            ],
+            unidentifiedPlayers: [
+                UnidentifiedPlayer(
+                    personBox: player1Box,
+                    torsoBox: player1Torso,
+                    jerseyColor: teamBlue,
+                    sharpnessScore: 0.78
+                )
+            ],
+            durationSeconds: 0.3
+        )
+
+        // Frame 2 (t = 0.2s): Next burst frame — OCR reads #1, while #7's torso is obscured by an arm
+        let frame2 = PhotoAnalysisResult(
+            sourceURL: URL(fileURLWithPath: "/tmp/JWW02201.jpg"),
+            imageWidth: 3200,
+            imageHeight: 2133,
+            captureDate: baseDate.addingTimeInterval(0.2),
+            detectedPlayerCount: 2,
+            detections: [
+                JerseyDetection(
+                    number: "1",
+                    confidence: 0.86,
+                    personBox: NormalizedRect(x: 0.13, y: 0.21, width: 0.22, height: 0.55),
+                    torsoBox: NormalizedRect(x: 0.16, y: 0.29, width: 0.16, height: 0.24),
+                    jerseyColor: teamBlueShadow,
+                    sharpnessScore: 0.80,
+                    isPrimarySubject: true,
+                    source: .anchoredDigitBlob
+                )
+            ],
+            unidentifiedPlayers: [
+                UnidentifiedPlayer(
+                    personBox: NormalizedRect(x: 0.59, y: 0.23, width: 0.24, height: 0.55),
+                    torsoBox: NormalizedRect(x: 0.62, y: 0.31, width: 0.18, height: 0.24),
+                    jerseyColor: teamBlueShadow,
+                    sharpnessScore: 0.70
+                )
+            ],
+            durationSeconds: 0.3
+        )
+
+        // Frame 3 (t = 0.4s): An ORANGE opponent crosses in front of Player #1's exact screen spot — must NOT inherit #1!
+        let frame3 = PhotoAnalysisResult(
+            sourceURL: URL(fileURLWithPath: "/tmp/JWW02202.jpg"),
+            imageWidth: 3200,
+            imageHeight: 2133,
+            captureDate: baseDate.addingTimeInterval(0.4),
+            detectedPlayerCount: 1,
+            detections: [],
+            unidentifiedPlayers: [
+                UnidentifiedPlayer(
+                    personBox: player1Box,
+                    torsoBox: player1Torso,
+                    jerseyColor: opponentOrange,
+                    sharpnessScore: 0.75
+                )
+            ],
+            durationSeconds: 0.3
+        )
+
+        // Frame 4 (t = 6.0s): Separate play outside burst window — must NOT inherit #1 or #7!
+        let frame4 = PhotoAnalysisResult(
+            sourceURL: URL(fileURLWithPath: "/tmp/JWW02203.jpg"),
+            imageWidth: 3200,
+            imageHeight: 2133,
+            captureDate: baseDate.addingTimeInterval(6.0),
+            detectedPlayerCount: 1,
+            detections: [],
+            unidentifiedPlayers: [
+                UnidentifiedPlayer(
+                    personBox: player1Box,
+                    torsoBox: player1Torso,
+                    jerseyColor: teamBlue,
+                    sharpnessScore: 0.75
+                )
+            ],
+            durationSeconds: 0.3
+        )
+
+        let synced = BurstSyncEngine.synchronize(
+            results: [frame1, frame2, frame3, frame4],
+            burstWindowSeconds: 1.8
+        )
+
+        // Frame 1 should now have both #7 (direct OCR) and #1 (backward burst-synced)
+        #expect(Set(synced[0].uniqueNumbers) == Set(["1", "7"]))
+        #expect(synced[0].detections.first(where: { $0.number == "1" })?.source == .burstPropagated)
+        #expect(synced[0].detections.first(where: { $0.number == "7" })?.source == .poseTorsoOCR)
+
+        // Frame 2 should now have both #1 (direct OCR) and #7 (forward burst-synced)
+        #expect(Set(synced[1].uniqueNumbers) == Set(["1", "7"]))
+        #expect(synced[1].detections.first(where: { $0.number == "7" })?.source == .burstPropagated)
+        #expect(synced[1].detections.first(where: { $0.number == "1" })?.source == .anchoredDigitBlob)
+
+        // Frame 3 (orange opponent) must NOT inherit blue team's #1
+        #expect(synced[2].detections.isEmpty)
+
+        // Frame 4 (6.0s later, separate play) must NOT inherit #1
+        #expect(synced[3].detections.isEmpty)
+    }
+
     // MARK: - Helper
 
     private func writeSyntheticJPEG(

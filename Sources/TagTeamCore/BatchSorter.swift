@@ -62,6 +62,13 @@ public final class BatchSorter: Sendable {
         let workerLimit = max(1, min(maxConcurrency ?? 4, min(ProcessInfo.processInfo.activeProcessorCount, 4)))
         let total = files.count
         let detectorRef = self.detector
+        // Keep all detected players during per-frame OCR when Burst Sync is enabled so adjacent frames
+        // can bridge every player cleanly before optional primary-only narrowing.
+        var perImageConfig = config
+        if config.burstSyncEnabled {
+            perImageConfig.multiPlayerPolicy = .allDetectedPlayers
+        }
+        let scanConfig = perImageConfig
 
         var results: [PhotoAnalysisResult] = []
         results.reserveCapacity(total)
@@ -79,7 +86,7 @@ public final class BatchSorter: Sendable {
                     try Task.checkCancellation()
                     let start = CFAbsoluteTimeGetCurrent()
                     do {
-                        return try detectorRef.analyzeImage(at: fileURL, config: config)
+                        return try detectorRef.analyzeImage(at: fileURL, config: scanConfig)
                     } catch {
                         return PhotoAnalysisResult(
                             sourceURL: fileURL,
@@ -114,6 +121,21 @@ public final class BatchSorter: Sendable {
         results.sort {
             $0.sourceURL.lastPathComponent.localizedStandardCompare($1.sourceURL.lastPathComponent) == .orderedAscending
         }
+
+        if config.burstSyncEnabled && results.count >= 2 {
+            results = BurstSyncEngine.synchronize(
+                results: results,
+                burstWindowSeconds: config.burstWindowSeconds
+            )
+            if config.multiPlayerPolicy == .primarySubjectOnly {
+                for idx in results.indices {
+                    if let primary = results[idx].detections.first(where: \.isPrimarySubject) {
+                        results[idx].detections = [primary]
+                    }
+                }
+            }
+        }
+
         return results
     }
 
