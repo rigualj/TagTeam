@@ -77,7 +77,7 @@ struct ContentView: View {
                                 .foregroundStyle(.teal)
                         }
                     } else if viewModel.hasAnalyzedCurrentFolder {
-                        Text("\(viewModel.matchedPhotoCount) matched · \(viewModel.undetectedPhotoCount) undetected · \(viewModel.jerseySummaryCounts.count) jersey folders")
+                        Text("\(viewModel.matchedPhotoCount) matched · \(viewModel.filteredOutPhotoCount) filtered · \(viewModel.undetectedPhotoCount) undetected")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -508,6 +508,9 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 filterChip(mode: .all, count: viewModel.imageURLs.count, tint: .white)
                 filterChip(mode: .matched, count: viewModel.matchedPhotoCount, tint: .green)
+                if viewModel.filteredOutPhotoCount > 0 || viewModel.filterMode == .filteredOut {
+                    filterChip(mode: .filteredOut, count: viewModel.filteredOutPhotoCount, tint: .purple)
+                }
                 filterChip(mode: .undetected, count: viewModel.undetectedPhotoCount, tint: .orange)
 
                 if !viewModel.jerseySummaryCounts.isEmpty {
@@ -676,10 +679,9 @@ struct ContentView: View {
                     .frame(height: 16)
 
                 let detections = viewModel.selectedResult?.detections ?? []
-                if detections.isEmpty {
-                    Text(viewModel.teamColorFilterEnabled
-                         ? "No matching team jerseys (filtered or undetected)"
-                         : "Undetected (will stay untouched)")
+                let filteredOut = viewModel.filteredOutDetections(for: url)
+                if detections.isEmpty && filteredOut.isEmpty {
+                    Text("No number detected (will stay untouched)")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else {
@@ -742,6 +744,45 @@ struct ContentView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Color.teal.opacity(0.45), in: Capsule())
+                        }
+
+                        // Dimmed chips for detections filtered out by Team Color / Roster (1-click to include their jersey color!)
+                        ForEach(filteredOut.prefix(3)) { det in
+                            if let jc = det.jerseyColor {
+                                Menu {
+                                    Button {
+                                        viewModel.setPrimaryTeamColor(from: jc)
+                                    } label: {
+                                        Label("Set as My Team Color (\(jc.hexString))", systemImage: "tshirt.fill")
+                                    }
+
+                                    Button {
+                                        viewModel.setLiberoTeamColor(from: jc)
+                                    } label: {
+                                        Label("Include as Libero / 2nd Color (\(jc.hexString))", systemImage: "tshirt")
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(Color(
+                                                red: Double(jc.red) / 255.0,
+                                                green: Double(jc.green) / 255.0,
+                                                blue: Double(jc.blue) / 255.0
+                                            ))
+                                            .frame(width: 9, height: 9)
+                                            .overlay(Circle().strokeBorder(Color.white.opacity(0.6), lineWidth: 1))
+                                        Text("#\(det.number) (filtered)")
+                                            .font(.caption2.monospaced())
+                                    }
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .foregroundStyle(.white.opacity(0.75))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.purple.opacity(0.28), in: Capsule())
+                                .help("Filtered out by Team Color/Roster — click to include \(jc.hexString) as Team or Libero/2nd jersey color")
+                            }
                         }
                     }
                 }
@@ -828,6 +869,14 @@ struct ContentView: View {
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
                                             .background(Color.green, in: Capsule())
+                                            .padding(4)
+                                    } else if viewModel.resultsByURL[url]?.hasDetections == true {
+                                        Image(systemName: "line.3.horizontal.decrease")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(Color.purple.opacity(0.85), in: Capsule())
                                             .padding(4)
                                     } else if res != nil {
                                         Text("—")

@@ -9,6 +9,7 @@ import TagTeamCore
 enum PhotoFilterMode: Equatable, Hashable {
     case all
     case matched
+    case filteredOut
     case undetected
     case jersey(String)
 
@@ -16,6 +17,7 @@ enum PhotoFilterMode: Equatable, Hashable {
         switch self {
         case .all: return "All"
         case .matched: return "Matched"
+        case .filteredOut: return "Filtered"
         case .undetected: return "Undetected"
         case .jersey(let num): return "#\(num)"
         }
@@ -361,8 +363,27 @@ final class TagTeamViewModel {
         orderedResults.filter(\.hasDetections).count
     }
 
+    /// Photos where Vision detected >= 1 jersey number, but ALL detections were filtered out by Team Color / Roster.
+    var filteredOutPhotoCount: Int {
+        imageURLs.filter { url in
+            guard let raw = resultsByURL[url], raw.hasDetections else { return false }
+            return effectiveResult(for: url)?.hasDetections == false
+        }.count
+    }
+
+    /// Photos where Vision truly detected 0 jersey numbers.
     var undetectedPhotoCount: Int {
-        max(0, orderedResults.count - matchedPhotoCount)
+        imageURLs.filter { url in
+            guard let raw = resultsByURL[url] else { return false }
+            return !raw.hasDetections
+        }.count
+    }
+
+    /// Detections on `url` that were read by Vision but hidden by the active Team Color / Roster filter.
+    func filteredOutDetections(for url: URL) -> [JerseyDetection] {
+        guard let raw = resultsByURL[url] else { return [] }
+        let keptIDs = Set(effectiveResult(for: url)?.detections.map(\.id) ?? [])
+        return raw.detections.filter { !keptIDs.contains($0.id) }
     }
 
     /// Unique detected jersey numbers with their photo counts, sorted naturally (`0, 00, 1, 2, ..., 12`).
@@ -384,10 +405,15 @@ final class TagTeamViewModel {
             return imageURLs
         case .matched:
             return imageURLs.filter { effectiveResult(for: $0)?.hasDetections == true }
+        case .filteredOut:
+            return imageURLs.filter { url in
+                guard let raw = resultsByURL[url], raw.hasDetections else { return false }
+                return effectiveResult(for: url)?.hasDetections == false
+            }
         case .undetected:
-            return imageURLs.filter {
-                guard let res = effectiveResult(for: $0) else { return false }
-                return !res.hasDetections
+            return imageURLs.filter { url in
+                guard let raw = resultsByURL[url] else { return false }
+                return !raw.hasDetections
             }
         case .jersey(let num):
             return imageURLs.filter { effectiveResult(for: $0)?.uniqueNumbers.contains(num) == true }

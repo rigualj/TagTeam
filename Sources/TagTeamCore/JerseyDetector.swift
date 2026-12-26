@@ -825,11 +825,13 @@ public final class JerseyDetector: Sendable {
         let medB = Int(bs[bs.count / 2])
         let medLuma = (medR * 299 + medG * 587 + medB * 114) / 1000
 
-        // Choose physically plausible ink polarities & dual thresholds (high enough to ignore soft cloth wrinkles)
+        // Run crisp mid/high ink contrast passes FIRST (best separation on 2-digit numbers & net shots),
+        // falling back to 32 only for very dim hall lighting when higher contrast finds nothing.
         var passes: [(darkInk: Bool, delta: Int)] = []
-        if medLuma >= 55 {
+        if medLuma >= 50 {
             passes.append((true, 42))
             passes.append((true, 64))
+            passes.append((true, 32))
         }
         if medLuma <= 115 {
             passes.append((false, 46))
@@ -1079,25 +1081,29 @@ public final class JerseyDetector: Sendable {
 
     // MARK: - Jersey Fabric Color Sampling, Sharpness, Deduplication & Ranking Helpers
 
-    /// Samples the dominant jersey fabric sRGB color from a tight ring immediately surrounding the recognized
-    /// jersey number (`textBox`) in `fullImage`—guaranteeing pure shirt fabric even if the outer torso crop
-    /// includes gym walls, bleachers, or shorts.
+    /// Samples the dominant jersey fabric sRGB color from a tight ring strictly OUTSIDE `textBox`
+    /// in `fullImage`—preventing wide 2-digit numbers (like `#10`) or black net mesh from skewing shirt color.
     private func sampleDominantJerseyColor(
         in fullImage: CGImage,
         aroundTextBox textBox: NormalizedRect,
         fallbackTorso: CGImage
     ) -> JerseyColor? {
-        // Expand around the recognized digit box by ~0.75x on each side to capture surrounding shirt fabric
-        let padX = max(textBox.width * 0.85, textBox.height * 0.55)
-        let padY = max(textBox.height * 0.65, textBox.width * 0.45)
+        // Expand around the recognized digit box so plenty of clean shirt fabric surrounds wide 1- or 2-digit numbers
+        let padX = max(textBox.width * 1.05, textBox.height * 0.70)
+        let padY = max(textBox.height * 0.75, textBox.width * 0.45)
+        let ringX = max(0.0, textBox.x - padX)
+        let ringY = max(0.0, textBox.y - padY)
+        let ringMaxX = min(1.0, textBox.x + textBox.width + padX)
+        let ringMaxY = min(1.0, textBox.y + textBox.height + padY)
         let ringRect = NormalizedRect(
-            x: max(0.0, textBox.x - padX),
-            y: max(0.0, textBox.y - padY),
-            width: min(1.0, textBox.width + padX * 2.0),
-            height: min(1.0, textBox.height + padY * 2.0)
+            x: ringX,
+            y: ringY,
+            width: max(0.005, ringMaxX - ringX),
+            height: max(0.005, ringMaxY - ringY)
         )
         let cropRect = ringRect.toPixelRect(imageWidth: fullImage.width, imageHeight: fullImage.height)
-        let patch = (cropRect.width >= 10 && cropRect.height >= 10 ? fullImage.cropping(to: cropRect) : nil) ?? fallbackTorso
+        let usingTextRing = (cropRect.width >= 10 && cropRect.height >= 10)
+        let patch = (usingTextRing ? fullImage.cropping(to: cropRect) : nil) ?? fallbackTorso
 
         let sampleW = 48
         let sampleH = 48
@@ -1117,15 +1123,32 @@ public final class JerseyDetector: Sendable {
         ctx.interpolationQuality = .low
         ctx.draw(patch, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
 
-        // Use dominant quantized 3D RGB mode bucket on the outer fabric ring so black volleyball net mesh
-        // or nearby dark team text never drags the jersey shirt color toward gray/black!
+        // Map the exact `textBox` bounds (plus a 2px margin) inside the 48x48 patch so ZERO digit ink pixels are sampled
+        let exclMinX: Int
+        let exclMaxX: Int
+        let exclMinY: Int
+        let exclMaxY: Int
+        if usingTextRing {
+            let normMinX = (textBox.x - ringRect.x) / max(1e-6, ringRect.width)
+            let normMaxX = (textBox.x + textBox.width - ringRect.x) / max(1e-6, ringRect.width)
+            let normMinY = (textBox.y - ringRect.y) / max(1e-6, ringRect.height)
+            let normMaxY = (textBox.y + textBox.height - ringRect.y) / max(1e-6, ringRect.height)
+            exclMinX = max(2, Int((normMinX * Double(sampleW)).rounded(.down)) - 2)
+            exclMaxX = min(sampleW - 2, Int((normMaxX * Double(sampleW)).rounded(.up)) + 2)
+            exclMinY = max(2, Int((normMinY * Double(sampleH)).rounded(.down)) - 2)
+            exclMaxY = min(sampleH - 2, Int((normMaxY * Double(sampleH)).rounded(.up)) + 2)
+        } else {
+            exclMinX = 14; exclMaxX = 34; exclMinY = 14; exclMaxY = 34
+        }
+
+        // Dominant quantized 3D RGB mode bucket on the pure fabric ring (resistant to net mesh & shadows)
         struct BucketAcc { var count = 0; var rSum = 0; var gSum = 0; var bSum = 0 }
         var buckets: [Int: BucketAcc] = [:]
 
-        for y in 4..<44 {
-            for x in 4..<44 {
-                let inDigitCore = (x >= 14 && x < 34 && y >= 14 && y < 34)
-                if inDigitCore { continue }
+        for y in 3..<(sampleH - 3) {
+            for x in 3..<(sampleW - 3) {
+                let inDigitBox = (x >= exclMinX && x < exclMaxX && y >= exclMinY && y < exclMaxY)
+                if inDigitBox { continue }
                 let i = (y * sampleW + x) * 4
                 let r = Int(rgba[i])
                 let g = Int(rgba[i + 1])
