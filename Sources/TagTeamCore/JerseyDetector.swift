@@ -760,17 +760,17 @@ public final class JerseyDetector: Sendable {
     }
 
     /// Isolates high-contrast digit-shaped connected components against the dominant jersey fabric color
-    /// and renders them beside a matching-height `"NO."` anchor so Apple Vision's text-line detector
-    /// reliably reads standalone single-digit athletic numbers (e.g. `#9` on jumping volleyball blockers).
+    /// and renders smooth, anti-aliased grayscale crops beside a matching-height `"NO."` anchor so Apple
+    /// Vision's text-line detector reliably reads standalone single-digit athletic numbers (e.g. `#3`, `#9`).
     private func runAnchoredDigitBlobPass(
         on torso: CGImage,
         torsoBox: NormalizedRect,
         rosterFilter: Set<String>
     ) -> TorsoOCRMatch? {
-        let x0 = Int(Double(torso.width) * 0.06)
+        let x0 = Int(Double(torso.width) * 0.05)
         let y0 = Int(Double(torso.height) * 0.12)
-        let cw = max(16, Int(Double(torso.width) * 0.88))
-        let ch = max(16, Int(Double(torso.height) * 0.62))
+        let cw = max(16, Int(Double(torso.width) * 0.90))
+        let ch = max(16, Int(Double(torso.height) * 0.68))
         let coreRect = CGRect(
             x: x0,
             y: y0,
@@ -782,7 +782,7 @@ public final class JerseyDetector: Sendable {
             return nil
         }
 
-        let scale = 180.0 / Double(max(1, core.height))
+        let scale = 200.0 / Double(max(1, core.height))
         let w = max(24, Int((Double(core.width) * scale).rounded()))
         let h = max(24, Int((Double(core.height) * scale).rounded()))
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -825,8 +825,16 @@ public final class JerseyDetector: Sendable {
         let medB = Int(bs[bs.count / 2])
         let medLuma = (medR * 299 + medG * 587 + medB * 114) / 1000
 
-        // Order polarities by jersey brightness (lighter jerseys usually have dark numbers; darker jerseys have light numbers)
-        let polarities: [Bool] = medLuma >= 100 ? [true, false] : [false, true]
+        // Choose physically plausible ink polarities & dual thresholds (high enough to ignore soft cloth wrinkles)
+        var passes: [(darkInk: Bool, delta: Int)] = []
+        if medLuma >= 55 {
+            passes.append((true, 42))
+            passes.append((true, 64))
+        }
+        if medLuma <= 115 {
+            passes.append((false, 46))
+            passes.append((false, 74))
+        }
 
         struct Blob {
             let minX, maxX, minY, maxY, count: Int
@@ -834,24 +842,34 @@ public final class JerseyDetector: Sendable {
             var bh: Int { maxY - minY + 1 }
         }
 
-        for darkInk in polarities {
+        var lumas = [Int](repeating: 0, count: w * h)
+        for i in 0..<(w * h) {
+            let r = Int(rgba[i * 4])
+            let g = Int(rgba[i * 4 + 1])
+            let b = Int(rgba[i * 4 + 2])
+            lumas[i] = (r * 299 + g * 587 + b * 114) / 1000
+        }
+
+        for (darkInk, delta) in passes {
             var binary = [UInt8](repeating: 0, count: w * h)
+            let minDist = Double(delta)
             for y in 0..<h {
                 for x in 0..<w {
-                    let i = (y * w + x) * 4
+                    let idx = y * w + x
+                    let i = idx * 4
                     let r = Int(rgba[i])
                     let g = Int(rgba[i + 1])
                     let b = Int(rgba[i + 2])
-                    let luma = (r * 299 + g * 587 + b * 114) / 1000
+                    let luma = lumas[idx]
                     let dr = r - medR
                     let dg = g - medG
                     let db = b - medB
                     let colorDist = sqrt(Double(dr * dr + dg * dg + db * db))
                     let isInk = darkInk
-                        ? (luma < medLuma - 36 && colorDist > 42)
-                        : (luma > medLuma + 42 && colorDist > 45)
+                        ? (luma < medLuma - delta && colorDist > minDist)
+                        : (luma > medLuma + delta && colorDist > minDist)
                     if isInk {
-                        binary[y * w + x] = 1
+                        binary[idx] = 1
                     }
                 }
             }
@@ -887,147 +905,171 @@ public final class JerseyDetector: Sendable {
                     let aspect = Double(bw) / Double(max(1, bh))
                     let touchesEdge = (minX <= 1 || maxX >= w - 2 || minY <= 1 || maxY >= h - 2)
                     let fillRatio = Double(cnt) / Double(max(1, bw * bh))
-                    if !touchesEdge && hFrac >= 0.16 && hFrac <= 0.72 && aspect >= 0.20 && aspect <= 1.25 && fillRatio >= 0.22 && cnt >= 35 {
+                    if !touchesEdge && hFrac >= 0.16 && hFrac <= 0.74 && aspect >= 0.24 && aspect <= 1.32 && fillRatio >= 0.24 && cnt >= 45 {
                         blobs.append(Blob(minX: minX, maxX: maxX, minY: minY, maxY: maxY, count: cnt))
                     }
                 }
             }
 
             guard !blobs.isEmpty else { continue }
-            blobs.sort { $0.bh > $1.bh }
-            let primary = blobs[0]
-            var group = [primary]
-            for other in blobs.dropFirst() {
-                let sameH = abs(other.bh - primary.bh) <= Int(Double(primary.bh) * 0.30)
-                let sameRow = abs((other.minY + other.maxY) - (primary.minY + primary.maxY)) <= primary.bh / 2
-                let closeX = (other.minX - primary.maxX <= primary.bh) && (primary.minX - other.maxX <= primary.bh)
-                if sameH && sameRow && closeX {
-                    group.append(other)
-                }
+            // Rank blobs by pixel area × center proximity so bold central digits beat thin edge shadows
+            blobs.sort { a, b in
+                let aCx = Double(a.minX + a.maxX) * 0.5 / Double(w)
+                let bCx = Double(b.minX + b.maxX) * 0.5 / Double(w)
+                let aScore = Double(a.count) * (1.25 - abs(aCx - 0.5))
+                let bScore = Double(b.count) * (1.25 - abs(bCx - 0.5))
+                return aScore > bScore
             }
 
-            let uMinX = group.map(\.minX).min()!
-            let uMaxX = group.map(\.maxX).max()!
-            let uMinY = group.map(\.minY).min()!
-            let uMaxY = group.map(\.maxY).max()!
-            let uW = uMaxX - uMinX + 1
-            let uH = uMaxY - uMinY + 1
-
-            var digitMask = [UInt8](repeating: 255, count: uW * uH)
-            for y in uMinY...uMaxY {
-                for x in uMinX...uMaxX {
-                    if binary[y * w + x] == 1 {
-                        digitMask[(y - uMinY) * uW + (x - uMinX)] = 0
+            for primary in blobs.prefix(2) {
+                var group = [primary]
+                for other in blobs where other.minX != primary.minX || other.minY != primary.minY {
+                    let sameH = abs(other.bh - primary.bh) <= Int(Double(primary.bh) * 0.30)
+                    let sameRow = abs((other.minY + other.maxY) - (primary.minY + primary.maxY)) <= primary.bh / 2
+                    let closeX = (other.minX - primary.maxX <= primary.bh) && (primary.minX - other.maxX <= primary.bh)
+                    if sameH && sameRow && closeX {
+                        group.append(other)
                     }
                 }
-            }
 
-            let grayCS = CGColorSpaceCreateDeviceGray()
-            guard let digitProvider = CGDataProvider(data: Data(digitMask) as CFData),
-                  let digitCG = CGImage(
-                    width: uW,
-                    height: uH,
+                let uMinX = max(0, group.map(\.minX).min()! - 3)
+                let uMaxX = min(w - 1, group.map(\.maxX).max()! + 3)
+                let uMinY = max(0, group.map(\.minY).min()! - 3)
+                let uMaxY = min(h - 1, group.map(\.maxY).max()! + 3)
+                let uW = uMaxX - uMinX + 1
+                let uH = uMaxY - uMinY + 1
+                let groupAspect = Double(uW) / Double(max(1, uH))
+
+                // Smooth anti-aliased grayscale normalized to black-ink on pure-white background
+                // (preserves loops inside 9, 8, 6, 3 instead of breaking them with 1-bit thresholding!)
+                var grayPatch = [UInt8](repeating: 255, count: uW * uH)
+                let bgRef = Double(medLuma)
+                let inkRef = darkInk
+                    ? max(0.0, bgRef - Double(delta) * 1.45)
+                    : min(255.0, bgRef + Double(delta) * 1.45)
+                let denom = max(12.0, abs(bgRef - inkRef))
+
+                for y in uMinY...uMaxY {
+                    for x in uMinX...uMaxX {
+                        let l = Double(lumas[y * w + x])
+                        let strength = darkInk ? (bgRef - l) / denom : (l - bgRef) / denom
+                        let clamped = min(max((strength - 0.15) / 0.70, 0.0), 1.0)
+                        grayPatch[(y - uMinY) * uW + (x - uMinX)] = UInt8(min(max(Int(((1.0 - clamped) * 255.0).rounded()), 0), 255))
+                    }
+                }
+
+                let grayCS = CGColorSpaceCreateDeviceGray()
+                guard let digitProvider = CGDataProvider(data: Data(grayPatch) as CFData),
+                      let digitCG = CGImage(
+                        width: uW,
+                        height: uH,
+                        bitsPerComponent: 8,
+                        bitsPerPixel: 8,
+                        bytesPerRow: uW,
+                        space: grayCS,
+                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                        provider: digitProvider,
+                        decode: nil,
+                        shouldInterpolate: true,
+                        intent: .defaultIntent
+                      ) else {
+                    continue
+                }
+
+                let targetH: CGFloat = 120
+                let drawW = CGFloat(uW) * (targetH / CGFloat(max(1, uH)))
+                let cardW = Int((drawW + 340).rounded())
+                let cardH = 260
+                guard let outCtx = CGContext(
+                    data: nil,
+                    width: cardW,
+                    height: cardH,
                     bitsPerComponent: 8,
-                    bitsPerPixel: 8,
-                    bytesPerRow: uW,
-                    space: grayCS,
-                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-                    provider: digitProvider,
-                    decode: nil,
-                    shouldInterpolate: true,
-                    intent: .defaultIntent
-                  ) else {
-                continue
-            }
+                    bytesPerRow: cardW * 4,
+                    space: cs,
+                    bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+                ) else {
+                    continue
+                }
 
-            let targetH: CGFloat = 120
-            let drawW = CGFloat(uW) * (targetH / CGFloat(max(1, uH)))
-            let cardW = Int((drawW + 340).rounded())
-            let cardH = 260
-            guard let outCtx = CGContext(
-                data: nil,
-                width: cardW,
-                height: cardH,
-                bitsPerComponent: 8,
-                bytesPerRow: cardW * 4,
-                space: cs,
-                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-            ) else {
-                continue
-            }
+                outCtx.setFillColor(CGColor(colorSpace: cs, components: [1, 1, 1, 1])!)
+                outCtx.fill(CGRect(x: 0, y: 0, width: cardW, height: cardH))
 
-            outCtx.setFillColor(CGColor(colorSpace: cs, components: [1, 1, 1, 1])!)
-            outCtx.fill(CGRect(x: 0, y: 0, width: cardW, height: cardH))
+                let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, targetH * 0.92, nil)
+                let attrs: [CFString: Any] = [
+                    kCTFontAttributeName: font,
+                    kCTForegroundColorAttributeName: CGColor(colorSpace: cs, components: [0, 0, 0, 1])!
+                ]
+                let line = CTLineCreateWithAttributedString(CFAttributedStringCreate(nil, "NO." as CFString, attrs as CFDictionary)!)
+                let b = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+                let digitY = (CGFloat(cardH) - targetH) * 0.5
+                let startX: CGFloat = 45
+                outCtx.textPosition = CGPoint(x: startX - b.origin.x, y: digitY + (targetH - b.height) * 0.5 - b.origin.y)
+                CTLineDraw(line, outCtx)
+                outCtx.interpolationQuality = .high
+                outCtx.draw(digitCG, in: CGRect(x: startX + b.width + 18, y: digitY, width: drawW, height: targetH))
 
-            let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, targetH * 0.92, nil)
-            let attrs: [CFString: Any] = [
-                kCTFontAttributeName: font,
-                kCTForegroundColorAttributeName: CGColor(colorSpace: cs, components: [0, 0, 0, 1])!
-            ]
-            let line = CTLineCreateWithAttributedString(CFAttributedStringCreate(nil, "NO." as CFString, attrs as CFDictionary)!)
-            let b = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-            let digitY = (CGFloat(cardH) - targetH) * 0.5
-            let startX: CGFloat = 45
-            outCtx.textPosition = CGPoint(x: startX - b.origin.x, y: digitY + (targetH - b.height) * 0.5 - b.origin.y)
-            CTLineDraw(line, outCtx)
-            outCtx.interpolationQuality = .high
-            outCtx.draw(digitCG, in: CGRect(x: startX + b.width + 18, y: digitY, width: drawW, height: targetH))
+                guard let cardImage = outCtx.makeImage() else { continue }
 
-            guard let cardImage = outCtx.makeImage() else { continue }
+                let req = VNRecognizeTextRequest()
+                req.recognitionLevel = .accurate
+                req.usesLanguageCorrection = false
+                req.automaticallyDetectsLanguage = false
+                req.recognitionLanguages = ["en-US"]
+                req.minimumTextHeight = 0.0
 
-            let req = VNRecognizeTextRequest()
-            req.recognitionLevel = .accurate
-            req.usesLanguageCorrection = false
-            req.automaticallyDetectsLanguage = false
-            req.recognitionLanguages = ["en-US"]
-            req.minimumTextHeight = 0.0
+                let handler = VNImageRequestHandler(cgImage: cardImage, orientation: .up, options: [:])
+                guard (try? handler.perform([req])) != nil,
+                      let observations = req.results else {
+                    continue
+                }
 
-            let handler = VNImageRequestHandler(cgImage: cardImage, orientation: .up, options: [:])
-            guard (try? handler.perform([req])) != nil,
-                  let observations = req.results else {
-                continue
-            }
+                for obs in observations {
+                    for cand in obs.topCandidates(2) {
+                        let text = cand.string.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                        // Strictly require our synthetic "NO." / "NO" prefix followed immediately by pure ASCII digits
+                        let suffix: String?
+                        if text.hasPrefix("NO.") {
+                            suffix = String(text.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                        } else if text.hasPrefix("NO ") {
+                            suffix = String(text.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                        } else if text.hasPrefix("NO") && text.count <= 4 {
+                            suffix = String(text.dropFirst(2))
+                        } else {
+                            suffix = nil
+                        }
 
-            for obs in observations {
-                for cand in obs.topCandidates(2) {
-                    let text = cand.string.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                    // Strictly require our synthetic "NO." prefix followed immediately by pure ASCII digits (zero letter rescue!)
-                    let suffix: String?
-                    if text.hasPrefix("NO.") {
-                        suffix = String(text.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                    } else if text.hasPrefix("NO ") {
-                        suffix = String(text.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                    } else {
-                        suffix = nil
+                        guard let rawDigits = suffix,
+                              let normalized = JerseyNumberParser.normalizeStrictDigits(rawDigits) else {
+                            continue
+                        }
+                        // Reject ultra-thin vertical jersey seams/reflections misread as "1"
+                        if normalized == "1" && groupAspect < 0.30 {
+                            continue
+                        }
+                        if !rosterFilter.isEmpty && !rosterFilter.contains(normalized) {
+                            continue
+                        }
+
+                        let blobLocalX = 0.05 + (Double(uMinX) / Double(w)) * 0.90
+                        let blobLocalY = 0.12 + (Double(uMinY) / Double(h)) * 0.68
+                        let blobLocalW = (Double(uW) / Double(w)) * 0.90
+                        let blobLocalH = (Double(uH) / Double(h)) * 0.68
+
+                        let fullTextBox = NormalizedRect(
+                            x: torsoBox.x + blobLocalX * torsoBox.width,
+                            y: torsoBox.y + blobLocalY * torsoBox.height,
+                            width: blobLocalW * torsoBox.width,
+                            height: blobLocalH * torsoBox.height
+                        )
+
+                        return TorsoOCRMatch(
+                            number: normalized,
+                            confidence: min(0.86, Double(cand.confidence) * 0.86),
+                            textBoxInFullImage: fullTextBox,
+                            source: .anchoredDigitBlob
+                        )
                     }
-
-                    guard let rawDigits = suffix,
-                          let normalized = JerseyNumberParser.normalizeStrictDigits(rawDigits) else {
-                        continue
-                    }
-                    if !rosterFilter.isEmpty && !rosterFilter.contains(normalized) {
-                        continue
-                    }
-
-                    // Map blob bounds back into full-image normalized coordinates
-                    let blobLocalX = 0.06 + (Double(uMinX) / Double(w)) * 0.88
-                    let blobLocalY = 0.12 + (Double(uMinY) / Double(h)) * 0.62
-                    let blobLocalW = (Double(uW) / Double(w)) * 0.88
-                    let blobLocalH = (Double(uH) / Double(h)) * 0.62
-
-                    let fullTextBox = NormalizedRect(
-                        x: torsoBox.x + blobLocalX * torsoBox.width,
-                        y: torsoBox.y + blobLocalY * torsoBox.height,
-                        width: blobLocalW * torsoBox.width,
-                        height: blobLocalH * torsoBox.height
-                    )
-
-                    return TorsoOCRMatch(
-                        number: normalized,
-                        confidence: min(0.86, Double(cand.confidence) * 0.86),
-                        textBoxInFullImage: fullTextBox,
-                        source: .anchoredDigitBlob
-                    )
                 }
             }
         }
@@ -1075,30 +1117,36 @@ public final class JerseyDetector: Sendable {
         ctx.interpolationQuality = .low
         ctx.draw(patch, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
 
-        // Sample the outer fabric ring (avoiding the digit ink in the dead center of the patch!)
-        var rs: [UInt8] = []
-        var gs: [UInt8] = []
-        var bs: [UInt8] = []
-        rs.reserveCapacity(1400)
-        gs.reserveCapacity(1400)
-        bs.reserveCapacity(1400)
+        // Use dominant quantized 3D RGB mode bucket on the outer fabric ring so black volleyball net mesh
+        // or nearby dark team text never drags the jersey shirt color toward gray/black!
+        struct BucketAcc { var count = 0; var rSum = 0; var gSum = 0; var bSum = 0 }
+        var buckets: [Int: BucketAcc] = [:]
 
         for y in 4..<44 {
             for x in 4..<44 {
                 let inDigitCore = (x >= 14 && x < 34 && y >= 14 && y < 34)
                 if inDigitCore { continue }
                 let i = (y * sampleW + x) * 4
-                rs.append(rgba[i])
-                gs.append(rgba[i + 1])
-                bs.append(rgba[i + 2])
+                let r = Int(rgba[i])
+                let g = Int(rgba[i + 1])
+                let b = Int(rgba[i + 2])
+                let key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+                var acc = buckets[key] ?? BucketAcc()
+                acc.count += 1
+                acc.rSum += r
+                acc.gSum += g
+                acc.bSum += b
+                buckets[key] = acc
             }
         }
-        guard !rs.isEmpty else { return nil }
-        rs.sort()
-        gs.sort()
-        bs.sort()
-        let mid = rs.count / 2
-        return JerseyColor(red: rs[mid], green: gs[mid], blue: bs[mid])
+        guard let dominant = buckets.values.max(by: { $0.count < $1.count }), dominant.count > 0 else {
+            return nil
+        }
+        return JerseyColor(
+            red: UInt8(min(255, max(0, dominant.rSum / dominant.count))),
+            green: UInt8(min(255, max(0, dominant.gSum / dominant.count))),
+            blue: UInt8(min(255, max(0, dominant.bSum / dominant.count)))
+        )
     }
 
     private func computeSharpnessScore(of image: CGImage) -> Double {

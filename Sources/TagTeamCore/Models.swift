@@ -149,12 +149,15 @@ public struct JerseyColor: Sendable, Codable, Equatable, Hashable {
         let chroma2 = hypot(c2.a, c2.b)
 
         // When both colors have real saturation (not white/gray/black), down-weight lightness shifts from gym shadows
+        // and emphasize chromaticity (a*, b*) so blue jerseys cleanly separate from shadowed white/beige opponents!
         let bothChromatic = (chroma1 >= 12.0 && chroma2 >= 12.0)
-        let lWeight = bothChromatic ? 0.52 : 0.95
+        let eitherChromatic = (chroma1 >= 12.0 || chroma2 >= 12.0)
+        let lWeight = bothChromatic ? 0.50 : 0.92
+        let abWeight = eitherChromatic ? 1.35 : 1.0
 
         let dl = (c1.l - c2.l) * lWeight
-        let da = c1.a - c2.a
-        let db = c1.b - c2.b
+        let da = (c1.a - c2.a) * abWeight
+        let db = (c1.b - c2.b) * abWeight
         return sqrt(dl * dl + da * da + db * db)
     }
 

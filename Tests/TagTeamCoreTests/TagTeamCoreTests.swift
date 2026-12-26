@@ -53,6 +53,13 @@ struct TagTeamCoreTests {
         // White Libero + Powder Blue team matches Libero while rejecting black opponent
         #expect(whiteLibero.matches(anyOf: [kokoroBright, whiteLibero], tolerance: 28.0))
         #expect(!blackOpponent.matches(anyOf: [kokoroBright, whiteLibero], tolerance: 28.0))
+
+        // Dim convention-hall powder blue (#41617A) must match bright & shadowed teammates while rejecting shadowed white/beige opponents (#746963)
+        let hallBlue = JerseyColor(red: 0x41, green: 0x61, blue: 0x7A)
+        let brightBlue = JerseyColor(red: 0x95, green: 0xC1, blue: 0xD1)
+        let shadowWhiteOpponent = JerseyColor(red: 0x74, green: 0x69, blue: 0x63)
+        #expect(brightBlue.matches(anyOf: [hallBlue], tolerance: 28.0))
+        #expect(!shadowWhiteOpponent.matches(anyOf: [hallBlue], tolerance: 28.0))
     }
 
     @Test("MetadataTagger losslessly injects IPTC keywords while preserving existing keywords and camera EXIF")
