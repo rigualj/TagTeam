@@ -162,6 +162,61 @@ struct TagTeamCoreTests {
         #expect(MetadataTagger.readIPTCKeywords(from: j12File).contains("jersey_4"))
     }
 
+    @Test("RunLogger formats matched, filtered-out, and undetected photo sections clearly")
+    func runLoggerFormatting() {
+        let folder = URL(fileURLWithPath: "/tmp/VolleyballMatch")
+        let photo1 = folder.appendingPathComponent("DSC0001.JPG")
+        let photo2 = folder.appendingPathComponent("DSC0002.JPG")
+        let photo3 = folder.appendingPathComponent("DSC0003.JPG")
+
+        let det4 = JerseyDetection(
+            number: "4",
+            confidence: 1.0,
+            jerseyColor: JerseyColor(red: 134, green: 187, blue: 224),
+            sharpnessScore: 0.78,
+            isPrimarySubject: true,
+            source: .poseTorsoOCR
+        )
+        let detOpp2 = JerseyDetection(
+            number: "2",
+            confidence: 0.96,
+            jerseyColor: JerseyColor(red: 110, green: 34, blue: 44),
+            sharpnessScore: 0.70,
+            isPrimarySubject: true,
+            source: .poseTorsoOCR
+        )
+
+        let rawResults = [
+            PhotoAnalysisResult(sourceURL: photo1, imageWidth: 3200, imageHeight: 2133, detectedPlayerCount: 3, detections: [det4], durationSeconds: 0.35),
+            PhotoAnalysisResult(sourceURL: photo2, imageWidth: 3200, imageHeight: 2133, detectedPlayerCount: 2, detections: [detOpp2], durationSeconds: 0.31),
+            PhotoAnalysisResult(sourceURL: photo3, imageWidth: 3200, imageHeight: 2133, detectedPlayerCount: 2, detections: [], durationSeconds: 0.28)
+        ]
+        let effectiveResults = [
+            rawResults[0],
+            PhotoAnalysisResult(sourceURL: photo2, imageWidth: 3200, imageHeight: 2133, detectedPlayerCount: 2, detections: [], durationSeconds: 0.31),
+            rawResults[2]
+        ]
+
+        var cfg = TagTeamConfig()
+        cfg.teamJerseyColors = [JerseyColor(red: 134, green: 187, blue: 224)]
+
+        let report = RunLogger.formatScanReport(
+            inputFolder: folder,
+            rawResults: rawResults,
+            effectiveResults: effectiveResults,
+            config: cfg,
+            totalDurationSeconds: 0.94
+        )
+
+        #expect(report.contains("DSC0001.JPG"))
+        #expect(report.contains("FOUND #4"))
+        #expect(report.contains("FILTERED OUT #2"))
+        #expect(report.contains("team color mismatch"))
+        #expect(report.contains("DSC0003.JPG"))
+        #expect(report.contains("NO NUMBER FOUND"))
+        #expect(report.contains("=== NO NUMBER FOUND (1 photos) ==="))
+    }
+
     // MARK: - Helper
 
     private func writeSyntheticJPEG(

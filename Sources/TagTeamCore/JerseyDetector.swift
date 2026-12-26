@@ -24,7 +24,10 @@ public final class JerseyDetector: Sendable {
 
     public func analyzeImage(at url: URL, config: TagTeamConfig = TagTeamConfig()) throws -> PhotoAnalysisResult {
         let startTime = CFAbsoluteTimeGetCurrent()
-        let uprightImage = try decodeUprightCGImage(at: url)
+        let uprightImage = try decodeUprightCGImage(
+            at: url,
+            maxLongEdge: config.fastDecodeEnabled ? 3200 : nil
+        )
         let imgW = uprightImage.width
         let imgH = uprightImage.height
 
@@ -1174,11 +1177,28 @@ public final class JerseyDetector: Sendable {
 
     // MARK: - Upright Image Decoding
 
-    private func decodeUprightCGImage(at url: URL) throws -> CGImage {
+    private func decodeUprightCGImage(at url: URL, maxLongEdge: Int? = nil) throws -> CGImage {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             throw TagTeamError.unreadableImage(url)
         }
         let props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+        let rawW = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let rawH = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+
+        // Fast hardware-accelerated subsampled JPEG decode + automatic EXIF orientation transform
+        if let maxEdge = maxLongEdge, max(rawW, rawH) > maxEdge {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false
+            ]
+            if let fastThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                return fastThumb
+            }
+        }
+
         let rawOrientation = (props[kCGImagePropertyOrientation] as? UInt32)
             ?? ((props[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFOrientation] as? UInt32)
             ?? 1

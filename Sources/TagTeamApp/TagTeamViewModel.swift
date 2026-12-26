@@ -37,6 +37,8 @@ private struct PersistedTagTeamPreferences: Codable {
     var liberoTeamColor: JerseyColor?
     var jerseyColorTolerance: Double?
     var enableEnhancedSecondPass: Bool
+    var fastDecodeEnabled: Bool?
+    var saveLogInPhotoFolder: Bool?
     var includeAllImageFormats: Bool
     var skipExisting: Bool
     var showBoundingBoxes: Bool
@@ -112,6 +114,12 @@ final class TagTeamViewModel {
     var enableEnhancedSecondPass: Bool = true {
         didSet { savePreferences() }
     }
+    var fastDecodeEnabled: Bool = true {
+        didSet { savePreferences() }
+    }
+    var saveLogInPhotoFolder: Bool = false {
+        didSet { savePreferences() }
+    }
     var includeAllImageFormats: Bool = false {
         didSet {
             savePreferences()
@@ -135,6 +143,8 @@ final class TagTeamViewModel {
     var sortCompleted: Int = 0
     var sortTotal: Int = 0
     var lastSortSummary: SortBatchSummary?
+    var lastLogURL: URL?
+    var lastScanDurationSeconds: Double = 0
     var errorMessage: String?
 
     private let sorter = BatchSorter()
@@ -184,6 +194,12 @@ final class TagTeamViewModel {
             jerseyColorTolerance = savedTolerance
         }
         enableEnhancedSecondPass = prefs.enableEnhancedSecondPass
+        if let savedFast = prefs.fastDecodeEnabled {
+            fastDecodeEnabled = savedFast
+        }
+        if let savedLocalLog = prefs.saveLogInPhotoFolder {
+            saveLogInPhotoFolder = savedLocalLog
+        }
         includeAllImageFormats = prefs.includeAllImageFormats
         skipExisting = prefs.skipExisting
         showBoundingBoxes = prefs.showBoundingBoxes
@@ -207,6 +223,8 @@ final class TagTeamViewModel {
             liberoTeamColor: liberoTeamColor,
             jerseyColorTolerance: jerseyColorTolerance,
             enableEnhancedSecondPass: enableEnhancedSecondPass,
+            fastDecodeEnabled: fastDecodeEnabled,
+            saveLogInPhotoFolder: saveLogInPhotoFolder,
             includeAllImageFormats: includeAllImageFormats,
             skipExisting: skipExisting,
             showBoundingBoxes: showBoundingBoxes,
@@ -240,7 +258,8 @@ final class TagTeamViewModel {
             metadataPolicy: metadataPolicy,
             includeAllImageFormats: includeAllImageFormats,
             skipExisting: skipExisting,
-            enableEnhancedSecondPass: enableEnhancedSecondPass
+            enableEnhancedSecondPass: enableEnhancedSecondPass,
+            fastDecodeEnabled: fastDecodeEnabled
         )
     }
 
@@ -258,7 +277,8 @@ final class TagTeamViewModel {
             metadataPolicy: metadataPolicy,
             includeAllImageFormats: includeAllImageFormats,
             skipExisting: skipExisting,
-            enableEnhancedSecondPass: enableEnhancedSecondPass
+            enableEnhancedSecondPass: enableEnhancedSecondPass,
+            fastDecodeEnabled: fastDecodeEnabled
         )
     }
 
@@ -589,6 +609,7 @@ final class TagTeamViewModel {
         let config = analysisConfig
         let files = imageURLs
         let batchSorter = sorter
+        let scanStart = CFAbsoluteTimeGetCurrent()
 
         analyzeTask = Task { @MainActor [weak self] in
             guard let vm = self else { return }
@@ -610,6 +631,8 @@ final class TagTeamViewModel {
                 }
                 vm.isAnalyzing = false
                 vm.hasAnalyzedCurrentFolder = true
+                vm.lastScanDurationSeconds = CFAbsoluteTimeGetCurrent() - scanStart
+                vm.writeCurrentScanLog()
             } catch is CancellationError {
                 vm.isAnalyzing = false
             } catch {
@@ -694,6 +717,7 @@ final class TagTeamViewModel {
                 }
                 vm.isSorting = false
                 vm.lastSortSummary = summary
+                vm.writeCurrentScanLog(appendingSortSummary: summary)
             } catch is CancellationError {
                 vm.isSorting = false
             } catch {
@@ -720,6 +744,58 @@ final class TagTeamViewModel {
     func revealPhotoInFinder(_ url: URL) {
         if FileManager.default.fileExists(atPath: url.path) {
             NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
+
+    // MARK: - Scan & Sort Log File
+
+    func writeCurrentScanLog(appendingSortSummary sortSummary: SortBatchSummary? = nil) {
+        guard let inputFolder, !imageURLs.isEmpty else { return }
+        let rawList = imageURLs.compactMap { resultsByURL[$0] }
+        guard !rawList.isEmpty else { return }
+        let effectiveList = imageURLs.compactMap { effectiveResult(for: $0) }
+        let cfg = currentConfig
+
+        var content = RunLogger.formatScanReport(
+            inputFolder: inputFolder,
+            rawResults: rawList,
+            effectiveResults: effectiveList,
+            config: cfg,
+            totalDurationSeconds: lastScanDurationSeconds
+        )
+        if let sortSummary {
+            content += RunLogger.formatSortSection(summary: sortSummary, config: cfg)
+        }
+
+        do {
+            let localCopyFolder = saveLogInPhotoFolder ? inputFolder : nil
+            let savedURL = try RunLogger.saveLog(content: content, alsoSaveInFolder: localCopyFolder)
+            lastLogURL = savedURL
+        } catch {
+            // Non-fatal; never interrupt photo sorting if log write fails
+        }
+    }
+
+    func openLatestLog() {
+        // Refresh log first so any live Team Color / Roster / Manual edits are reflected in latest.log!
+        if hasAnalyzedCurrentFolder {
+            writeCurrentScanLog(appendingSortSummary: lastSortSummary)
+        }
+        let target = lastLogURL ?? RunLogger.latestLogURL
+        if FileManager.default.fileExists(atPath: target.path) {
+            NSWorkspace.shared.open(target)
+        }
+    }
+
+    func revealLogsFolderInFinder() {
+        if hasAnalyzedCurrentFolder {
+            writeCurrentScanLog(appendingSortSummary: lastSortSummary)
+        }
+        let target = lastLogURL ?? RunLogger.latestLogURL
+        if FileManager.default.fileExists(atPath: target.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([target])
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([RunLogger.logsDirectoryURL])
         }
     }
 

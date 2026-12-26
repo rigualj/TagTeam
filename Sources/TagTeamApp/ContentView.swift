@@ -89,7 +89,7 @@ struct ContentView: View {
                 .padding(10)
                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Button("Change Folder…") {
                         viewModel.openFolderPicker()
                     }
@@ -100,6 +100,14 @@ struct ContentView: View {
                     }
                     .controlSize(.small)
                     .disabled(viewModel.imageURLs.isEmpty || viewModel.isAnalyzing || viewModel.isSorting)
+
+                    if viewModel.hasAnalyzedCurrentFolder {
+                        Button("Log") {
+                            viewModel.openLatestLog()
+                        }
+                        .controlSize(.small)
+                        .help("Open ~/Library/Logs/TagTeam/latest.log")
+                    }
                 }
             } else {
                 Button {
@@ -256,6 +264,7 @@ struct ContentView: View {
                         Slider(value: $viewModel.minSharpness, in: 0.0...0.45, step: 0.03)
                     }
 
+                    Toggle("Fast hardware decode (3200px, 3× faster)", isOn: $viewModel.fastDecodeEnabled)
                     Toggle("Contrast-enhanced 2nd pass (nets / dark jerseys)", isOn: $viewModel.enableEnhancedSecondPass)
                     Toggle("Show player detection boxes in preview", isOn: $viewModel.showBoundingBoxes)
                     Toggle("Show torso crop boxes in preview", isOn: $viewModel.showTorsoBoxes)
@@ -316,6 +325,10 @@ struct ContentView: View {
 
             Toggle("Skip files already present in jersey folders", isOn: $viewModel.skipExisting)
                 .font(.caption)
+
+            Toggle("Also save tagteam_log.txt in photo folder", isOn: $viewModel.saveLogInPhotoFolder)
+                .font(.caption)
+                .help("Logs are always saved to ~/Library/Logs/TagTeam/latest.log; enable this to also drop a copy in the photo folder.")
         }
     }
 
@@ -415,6 +428,11 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button("Log") {
+                        viewModel.openLatestLog()
+                    }
+                    .controlSize(.small)
+                    .help("Open scan & sort log")
                     Button("Reveal") {
                         viewModel.revealOutputInFinder()
                     }

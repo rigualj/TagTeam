@@ -36,6 +36,7 @@ struct TagTeamCLI {
         let dryRun: Bool
         let jsonOutput: Bool
         let quiet: Bool
+        let saveFolderLog: Bool
     }
 
     enum CLIError: LocalizedError {
@@ -64,6 +65,7 @@ struct TagTeamCLI {
         var dryRun = false
         var jsonOutput = false
         var quiet = false
+        var saveFolderLog = false
 
         var i = 0
         func nextValue(for flag: String) throws -> String {
@@ -148,6 +150,12 @@ struct TagTeamCLI {
             case "--no-enhanced-pass":
                 config.enableEnhancedSecondPass = false
 
+            case "--full-res-decode":
+                config.fastDecodeEnabled = false
+
+            case "--save-folder-log":
+                saveFolderLog = true
+
             case "--all-formats":
                 config.includeAllImageFormats = true
 
@@ -203,7 +211,8 @@ struct TagTeamCLI {
             config: config,
             dryRun: dryRun,
             jsonOutput: jsonOutput,
-            quiet: quiet
+            quiet: quiet,
+            saveFolderLog: saveFolderLog
         )
     }
 
@@ -227,6 +236,7 @@ struct TagTeamCLI {
             print("")
         }
 
+        let scanStart = CFAbsoluteTimeGetCurrent()
         let results = try await sorter.analyzeFolder(
             at: cmd.inputFolder,
             config: cmd.config,
@@ -246,6 +256,19 @@ struct TagTeamCLI {
                 print("  [\(progress.completed)/\(progress.total)] \(progress.currentFileName) → (undetected · \(res.detectedPlayerCount) player\(res.detectedPlayerCount == 1 ? "" : "s") scanned)")
             }
         }
+        let scanDuration = CFAbsoluteTimeGetCurrent() - scanStart
+
+        let logContent = RunLogger.formatScanReport(
+            inputFolder: cmd.inputFolder,
+            rawResults: results,
+            effectiveResults: results,
+            config: cmd.config,
+            totalDurationSeconds: scanDuration
+        )
+        let savedLogURL = try? RunLogger.saveLog(
+            content: logContent,
+            alsoSaveInFolder: cmd.saveFolderLog ? cmd.inputFolder : nil
+        )
 
         if cmd.jsonOutput {
             let encoder = JSONEncoder()
@@ -281,6 +304,12 @@ struct TagTeamCLI {
             results: results,
             in: cmd.inputFolder,
             config: cmd.config
+        )
+        let sortSection = RunLogger.formatSortSection(summary: summary, config: cmd.config)
+        try? RunLogger.appendSection(
+            sortSection,
+            to: savedLogURL,
+            alsoSaveInFolder: cmd.saveFolderLog ? cmd.inputFolder : nil
         )
 
         if !cmd.quiet {

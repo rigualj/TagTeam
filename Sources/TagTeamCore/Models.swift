@@ -362,6 +362,8 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
     public var skipExisting: Bool
     /// When true, runs a second deterministic contrast-boosted OCR pass if the first torso pass finds nothing (helps through volleyball nets).
     public var enableEnhancedSecondPass: Bool
+    /// When true (default), uses hardware-accelerated 3200px JPEG decoding during analysis (3x-4x faster & much lower RAM on 26-61MP files; Sort & Tag still uses full-res originals).
+    public var fastDecodeEnabled: Bool
 
     public init(
         folderPrefix: String = "jersey_",
@@ -376,7 +378,8 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
         metadataPolicy: MetadataTagPolicy = .embedLosslessIPTCAndEXIF,
         includeAllImageFormats: Bool = false,
         skipExisting: Bool = false,
-        enableEnhancedSecondPass: Bool = true
+        enableEnhancedSecondPass: Bool = true,
+        fastDecodeEnabled: Bool = true
     ) {
         self.folderPrefix = folderPrefix
         self.minConfidence = min(max(minConfidence, 0.15), 0.95)
@@ -391,6 +394,7 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
         self.includeAllImageFormats = includeAllImageFormats
         self.skipExisting = skipExisting
         self.enableEnhancedSecondPass = enableEnhancedSecondPass
+        self.fastDecodeEnabled = fastDecodeEnabled
     }
 
     public var sanitizedFolderPrefix: String {

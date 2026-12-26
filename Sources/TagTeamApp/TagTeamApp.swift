@@ -49,6 +49,17 @@ struct TagTeamApp: App {
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(viewModel.inputFolder == nil)
+
+                Divider()
+
+                Button("Open Latest Log") {
+                    viewModel.openLatestLog()
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+
+                Button("Reveal Logs Folder in Finder") {
+                    viewModel.revealLogsFolderInFinder()
+                }
             }
 
             CommandMenu("Navigate") {
