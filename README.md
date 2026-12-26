@@ -1,22 +1,35 @@
 # TagTeam
 
-**TagTeam** is a 100% local macOS app and CLI for sports photographers that detects jersey numbers on athletes, sorts photos into `jersey_12/`, `jersey_2/`, etc. subfolders, and losslessly embeds IPTC/EXIF keywords—with zero generative AI and zero cloud uploads.
+**TagTeam** is a 100% local macOS app and CLI for sports photographers that detects jersey numbers on athletes, filters by your team & libero jersey colors, sorts photos into `jersey_12/`, `jersey_2/`, etc. subfolders, and losslessly embeds IPTC/EXIF keywords—with zero generative AI and zero cloud uploads.
 
 ## Key Features
-- **Deterministic Local Vision Pipeline:** Uses Apple `Vision` (`VNDetectHumanRectanglesRequest` + `VNDetectHumanBodyPoseRequest` + full-resolution torso-crop `VNRecognizeTextRequest`) with automatic torso deskewing and a contrast-enhanced second pass for tricky gym lighting and volleyball nets.
+- **Deterministic Local Vision Pipeline:** Uses Apple `Vision` (`VNDetectHumanRectanglesRequest` + `VNDetectHumanBodyPoseRequest` + multi-pass torso-crop `VNRecognizeTextRequest` + smooth anti-aliased anchored digit-blob rescue) with `3200px` hardware-accelerated fast decoding (~0.35s/photo on Apple Silicon).
+- **Live Team + Libero Jersey Color Filtering (Zero Re-Scan):** Samples each player’s jersey fabric color strictly outside the digit box in gym-shadow-aware CIE L\*a\*b\* space. Click any detected or filtered jersey chip below the preview to set your **Primary Team Color** or **Libero / 2nd Color** in 1 click—automatically filtering out opposing teams while keeping your libero and teammates.
 - **Safe Copy / APFS Clone by Default (Optional Move):** Originals remain untouched; multi-player photos sorted into multiple jersey folders share disk blocks via macOS APFS copy-on-write cloning (zero extra SSD space). Undetected photos are skipped and left intact.
-- **Lossless Metadata Tagging:** Injects `jersey_12` and `#12` IPTC Keywords + EXIF UserComment into JPEGs using `CGImageDestinationCopyImageSource` **without re-encoding pixels**, and supports Adobe `.xmp` sidecars (ready for future Sony `.ARW` RAW pre-import workflows).
-- **Interactive Review & Fix Darkroom:** Inspect player bounding boxes, filter by jersey number or `Undetected`, quickly remove false positives or manually tag tricky through-the-net shots, then sort in one click.
-- **Optional Team Roster Filter:** Enter your team’s jersey numbers (e.g. `2, 4, 7, 11, 12, 15`) to filter out opponent jerseys and gym signage.
+- **Lossless Metadata Tagging:** Injects `jersey_12` and `#12` IPTC/XMP Keywords + EXIF `UserComment` into JPEGs using `CGImageDestinationCopyImageSource` **without re-encoding pixels**, and supports Adobe `.xmp` sidecars (ready for future Sony `.ARW` RAW pre-import workflows).
+- **Interactive Darkroom Review & Automatic Logs:** Filter by `All`, `Matched`, `Filtered`, `Undetected`, or individual jersey numbers (`#4`, `#9`, `#10`…), fix tricky shots with 1-second manual tags, and review full per-photo diagnostics automatically saved to `~/Library/Logs/TagTeam/latest.log` (`⇧⌘L`).
 
-## Building & Running
+## Building & Installing from Source
 ```bash
-# Run tests
+# Run unit tests
 swift test
 
 # Build Universal macOS App (dist/TagTeam.app) & CLI (dist/tagteam)
 ./scripts/build-app.sh
 
-# CLI quick test (dry run without modifying files)
-./dist/tagteam ~/Photos/VolleyballMatch --dry-run
+# Install locally
+cp -R dist/TagTeam.app /Applications/
+cp dist/tagteam /opt/homebrew/bin/tagteam
+```
+
+## CLI Usage
+```bash
+# Dry-run analysis without copying/moving files
+tagteam ~/Photos/VolleyballMatch --dry-run
+
+# Filter to your team & libero jersey colors + roster
+tagteam ~/Photos/VolleyballMatch --team-color "#41617A" --libero-color "#0C1228" --roster "2,4,6,7,9,10"
+
+# Sort using safe APFS copy + lossless IPTC/EXIF metadata
+tagteam ~/Photos/VolleyballMatch --mode copy --metadata iptc
 ```
