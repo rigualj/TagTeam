@@ -62,6 +62,7 @@ public enum DetectionSource: String, Sendable, Codable, Equatable, Hashable {
     case upperBodyOCR = "upper-body"
     case anchoredDigitBlob = "digit-blob"
     case enhancedTorsoOCR = "enhanced-torso"
+    case burstPropagated = "burst-sync"
     case manual = "manual"
 
     public var displayName: String {
@@ -70,6 +71,7 @@ public enum DetectionSource: String, Sendable, Codable, Equatable, Hashable {
         case .upperBodyOCR: return "Upper-Body OCR"
         case .anchoredDigitBlob: return "Isolated Digit Blob OCR"
         case .enhancedTorsoOCR: return "Enhanced Contrast OCR"
+        case .burstPropagated: return "Burst Sequence Sync"
         case .manual: return "Manual Tag"
         }
     }
@@ -213,14 +215,39 @@ public struct JerseyDetection: Sendable, Codable, Equatable, Hashable, Identifia
     }
 }
 
+/// A detected player torso in a photo whose jersey number wasn't read directly by OCR on this frame
+/// (retained so Burst Sequence Sync can propagate confirmed numbers from adjacent burst frames).
+public struct UnidentifiedPlayer: Sendable, Codable, Equatable, Hashable {
+    public var personBox: NormalizedRect
+    public var torsoBox: NormalizedRect
+    public var jerseyColor: JerseyColor?
+    public var sharpnessScore: Double
+
+    public init(
+        personBox: NormalizedRect,
+        torsoBox: NormalizedRect,
+        jerseyColor: JerseyColor? = nil,
+        sharpnessScore: Double = 0.0
+    ) {
+        self.personBox = personBox
+        self.torsoBox = torsoBox
+        self.jerseyColor = jerseyColor
+        self.sharpnessScore = max(0.0, sharpnessScore)
+    }
+}
+
 /// Analysis result for one photo in a sports shoot.
 public struct PhotoAnalysisResult: Sendable, Codable, Equatable, Identifiable {
     public var id: URL { sourceURL }
     public let sourceURL: URL
     public let imageWidth: Int
     public let imageHeight: Int
+    /// EXIF `DateTimeOriginal` (with sub-second precision when present) for deterministic burst grouping.
+    public let captureDate: Date?
     public let detectedPlayerCount: Int
     public var detections: [JerseyDetection]
+    /// Detected players on this frame without an OCR read yet (used by Burst Sequence Sync).
+    public var unidentifiedPlayers: [UnidentifiedPlayer]
     public let durationSeconds: Double
     public let errorDescription: String?
 
@@ -228,16 +255,20 @@ public struct PhotoAnalysisResult: Sendable, Codable, Equatable, Identifiable {
         sourceURL: URL,
         imageWidth: Int,
         imageHeight: Int,
+        captureDate: Date? = nil,
         detectedPlayerCount: Int,
         detections: [JerseyDetection],
+        unidentifiedPlayers: [UnidentifiedPlayer] = [],
         durationSeconds: Double,
         errorDescription: String? = nil
     ) {
         self.sourceURL = sourceURL
         self.imageWidth = imageWidth
         self.imageHeight = imageHeight
+        self.captureDate = captureDate
         self.detectedPlayerCount = detectedPlayerCount
         self.detections = detections
+        self.unidentifiedPlayers = unidentifiedPlayers
         self.durationSeconds = durationSeconds
         self.errorDescription = errorDescription
     }
@@ -367,6 +398,10 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
     public var enableEnhancedSecondPass: Bool
     /// When true (default), uses hardware-accelerated 3200px JPEG decoding during analysis (3x-4x faster & much lower RAM on 26-61MP files; Sort & Tag still uses full-res originals).
     public var fastDecodeEnabled: Bool
+    /// When true (default), propagates confirmed jersey detections across consecutive burst frames shot within `burstWindowSeconds` when player boxes overlap and jersey colors match.
+    public var burstSyncEnabled: Bool
+    /// Max gap in seconds between adjacent frames in a burst sequence (default `1.8s`).
+    public var burstWindowSeconds: Double
 
     public init(
         folderPrefix: String = "jersey_",
@@ -382,7 +417,9 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
         includeAllImageFormats: Bool = false,
         skipExisting: Bool = false,
         enableEnhancedSecondPass: Bool = true,
-        fastDecodeEnabled: Bool = true
+        fastDecodeEnabled: Bool = true,
+        burstSyncEnabled: Bool = true,
+        burstWindowSeconds: Double = 1.8
     ) {
         self.folderPrefix = folderPrefix
         self.minConfidence = min(max(minConfidence, 0.15), 0.95)
@@ -398,6 +435,8 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
         self.skipExisting = skipExisting
         self.enableEnhancedSecondPass = enableEnhancedSecondPass
         self.fastDecodeEnabled = fastDecodeEnabled
+        self.burstSyncEnabled = burstSyncEnabled
+        self.burstWindowSeconds = min(max(burstWindowSeconds, 0.3), 5.0)
     }
 
     public var sanitizedFolderPrefix: String {

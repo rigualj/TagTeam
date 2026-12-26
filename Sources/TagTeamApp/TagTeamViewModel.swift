@@ -34,12 +34,15 @@ private struct PersistedTagTeamPreferences: Codable {
     var minPlayerHeightFraction: Double
     var minSharpness: Double?
     var teamColorFilterEnabled: Bool?
+    var teamColors: [JerseyColor]?
     var primaryTeamColor: JerseyColor?
     var liberoColorEnabled: Bool?
     var liberoTeamColor: JerseyColor?
     var jerseyColorTolerance: Double?
     var enableEnhancedSecondPass: Bool
     var fastDecodeEnabled: Bool?
+    var burstSyncEnabled: Bool?
+    var burstWindowSeconds: Double?
     var saveLogInPhotoFolder: Bool?
     var includeAllImageFormats: Bool
     var skipExisting: Bool
@@ -58,6 +61,8 @@ final class TagTeamViewModel {
     var inputFolder: URL?
     var imageURLs: [URL] = []
     var resultsByURL: [URL: PhotoAnalysisResult] = [:]
+    var syncedResultsByURL: [URL: PhotoAnalysisResult] = [:]
+    var suppressedNumbersByURL: [URL: Set<String>] = [:]
     var selectedPhotoURL: URL?
     var filterMode: PhotoFilterMode = .all
     var isDropTargeted: Bool = false
@@ -101,13 +106,7 @@ final class TagTeamViewModel {
     var teamColorFilterEnabled: Bool = false {
         didSet { savePreferences() }
     }
-    var primaryTeamColor: JerseyColor = JerseyColor(red: 132, green: 188, blue: 220) {
-        didSet { savePreferences() }
-    }
-    var liberoColorEnabled: Bool = false {
-        didSet { savePreferences() }
-    }
-    var liberoTeamColor: JerseyColor = JerseyColor(red: 245, green: 245, blue: 245) {
+    var teamColors: [JerseyColor] = [JerseyColor(red: 132, green: 188, blue: 220)] {
         didSet { savePreferences() }
     }
     var jerseyColorTolerance: Double = 28.0 {
@@ -118,6 +117,22 @@ final class TagTeamViewModel {
     }
     var fastDecodeEnabled: Bool = true {
         didSet { savePreferences() }
+    }
+    var burstSyncEnabled: Bool = true {
+        didSet {
+            savePreferences()
+            if !isRestoringPreferences {
+                recomputeBurstSync()
+            }
+        }
+    }
+    var burstWindowSeconds: Double = 1.8 {
+        didSet {
+            savePreferences()
+            if !isRestoringPreferences {
+                recomputeBurstSync()
+            }
+        }
     }
     var saveLogInPhotoFolder: Bool = false {
         didSet { savePreferences() }
@@ -183,14 +198,19 @@ final class TagTeamViewModel {
         if let savedColorEnabled = prefs.teamColorFilterEnabled {
             teamColorFilterEnabled = savedColorEnabled
         }
-        if let savedPrimaryColor = prefs.primaryTeamColor {
-            primaryTeamColor = savedPrimaryColor
-        }
-        if let savedLiberoEnabled = prefs.liberoColorEnabled {
-            liberoColorEnabled = savedLiberoEnabled
-        }
-        if let savedLiberoColor = prefs.liberoTeamColor {
-            liberoTeamColor = savedLiberoColor
+        if let savedList = prefs.teamColors, !savedList.isEmpty {
+            teamColors = savedList
+        } else {
+            var migrated: [JerseyColor] = []
+            if let savedPrimaryColor = prefs.primaryTeamColor {
+                migrated.append(savedPrimaryColor)
+            }
+            if prefs.liberoColorEnabled == true, let savedLiberoColor = prefs.liberoTeamColor {
+                migrated.append(savedLiberoColor)
+            }
+            if !migrated.isEmpty {
+                teamColors = migrated
+            }
         }
         if let savedTolerance = prefs.jerseyColorTolerance {
             jerseyColorTolerance = savedTolerance
@@ -198,6 +218,12 @@ final class TagTeamViewModel {
         enableEnhancedSecondPass = prefs.enableEnhancedSecondPass
         if let savedFast = prefs.fastDecodeEnabled {
             fastDecodeEnabled = savedFast
+        }
+        if let savedBurstSync = prefs.burstSyncEnabled {
+            burstSyncEnabled = savedBurstSync
+        }
+        if let savedBurstWindow = prefs.burstWindowSeconds {
+            burstWindowSeconds = savedBurstWindow
         }
         if let savedLocalLog = prefs.saveLogInPhotoFolder {
             saveLogInPhotoFolder = savedLocalLog
@@ -220,12 +246,15 @@ final class TagTeamViewModel {
             minPlayerHeightFraction: minPlayerHeightFraction,
             minSharpness: minSharpness,
             teamColorFilterEnabled: teamColorFilterEnabled,
-            primaryTeamColor: primaryTeamColor,
-            liberoColorEnabled: liberoColorEnabled,
-            liberoTeamColor: liberoTeamColor,
+            teamColors: teamColors,
+            primaryTeamColor: teamColors.first,
+            liberoColorEnabled: teamColors.count > 1,
+            liberoTeamColor: teamColors.dropFirst().first,
             jerseyColorTolerance: jerseyColorTolerance,
             enableEnhancedSecondPass: enableEnhancedSecondPass,
             fastDecodeEnabled: fastDecodeEnabled,
+            burstSyncEnabled: burstSyncEnabled,
+            burstWindowSeconds: burstWindowSeconds,
             saveLogInPhotoFolder: saveLogInPhotoFolder,
             includeAllImageFormats: includeAllImageFormats,
             skipExisting: skipExisting,
@@ -241,11 +270,11 @@ final class TagTeamViewModel {
 
     var activeTeamColors: [JerseyColor] {
         guard teamColorFilterEnabled else { return [] }
-        return liberoColorEnabled ? [primaryTeamColor, liberoTeamColor] : [primaryTeamColor]
+        return teamColors
     }
 
-    /// Config used during Vision scanning: leaves roster, team colors, and multi-player policy unfiltered
-    /// so toggling/adjusting them in the UI updates all photos instantaneously with zero re-scanning!
+    /// Config used during Vision scanning: leaves roster, team colors, burst sync, and multi-player policy
+    /// unfiltered so toggling/adjusting them in the UI updates all photos instantaneously with zero re-scanning!
     var analysisConfig: TagTeamConfig {
         TagTeamConfig(
             folderPrefix: folderPrefix,
@@ -261,7 +290,9 @@ final class TagTeamViewModel {
             includeAllImageFormats: includeAllImageFormats,
             skipExisting: skipExisting,
             enableEnhancedSecondPass: enableEnhancedSecondPass,
-            fastDecodeEnabled: fastDecodeEnabled
+            fastDecodeEnabled: fastDecodeEnabled,
+            burstSyncEnabled: false,
+            burstWindowSeconds: burstWindowSeconds
         )
     }
 
@@ -280,20 +311,61 @@ final class TagTeamViewModel {
             includeAllImageFormats: includeAllImageFormats,
             skipExisting: skipExisting,
             enableEnhancedSecondPass: enableEnhancedSecondPass,
-            fastDecodeEnabled: fastDecodeEnabled
+            fastDecodeEnabled: fastDecodeEnabled,
+            burstSyncEnabled: burstSyncEnabled,
+            burstWindowSeconds: burstWindowSeconds
         )
     }
 
+    private func recomputeBurstSync() {
+        guard !resultsByURL.isEmpty else {
+            syncedResultsByURL = [:]
+            return
+        }
+        guard burstSyncEnabled && resultsByURL.count >= 2 else {
+            syncedResultsByURL = resultsByURL
+            return
+        }
+        let ordered = imageURLs.compactMap { resultsByURL[$0] }
+        let synced = BurstSyncEngine.synchronize(
+            results: ordered,
+            burstWindowSeconds: burstWindowSeconds
+        )
+        var map: [URL: PhotoAnalysisResult] = [:]
+        map.reserveCapacity(synced.count)
+        for res in synced {
+            map[res.sourceURL] = res
+        }
+        syncedResultsByURL = map
+    }
+
+    private func baseResult(for url: URL) -> PhotoAnalysisResult? {
+        syncedResultsByURL[url] ?? resultsByURL[url]
+    }
+
+    func hasRawDetections(for url: URL) -> Bool {
+        baseResult(for: url)?.hasDetections == true
+    }
+
+    var burstSyncedDetectionCount: Int {
+        guard burstSyncEnabled else { return 0 }
+        return orderedResults.reduce(0) { acc, res in
+            acc + res.detections.filter { $0.source == .burstPropagated }.count
+        }
+    }
+
     /// Applies live Team/Libero Jersey Color filter, Team Roster filter, and Primary-Only policy
-    /// instantaneously on top of the cached Vision scan results (always keeping manual tags intact).
+    /// instantaneously on top of the cached (and optionally burst-synced) Vision scan results.
     func effectiveResult(for url: URL) -> PhotoAnalysisResult? {
-        guard let raw = resultsByURL[url] else { return nil }
+        guard let raw = baseResult(for: url) else { return nil }
         let roster = JerseyNumberParser.parseRoster(rosterText)
         let colors = activeTeamColors
         let tol = jerseyColorTolerance
+        let suppressed = suppressedNumbersByURL[url] ?? []
 
         var filtered = raw.detections.filter { det in
             if det.source == .manual { return true }
+            if suppressed.contains(det.number) { return false }
             if !roster.isEmpty && !roster.contains(det.number) {
                 return false
             }
@@ -344,8 +416,10 @@ final class TagTeamViewModel {
             sourceURL: raw.sourceURL,
             imageWidth: raw.imageWidth,
             imageHeight: raw.imageHeight,
+            captureDate: raw.captureDate,
             detectedPlayerCount: raw.detectedPlayerCount,
             detections: filtered,
+            unidentifiedPlayers: raw.unidentifiedPlayers,
             durationSeconds: raw.durationSeconds,
             errorDescription: raw.errorDescription
         )
@@ -363,27 +437,28 @@ final class TagTeamViewModel {
         orderedResults.filter(\.hasDetections).count
     }
 
-    /// Photos where Vision detected >= 1 jersey number, but ALL detections were filtered out by Team Color / Roster.
+    /// Photos where Vision (or Burst Sync) detected >= 1 jersey number, but ALL detections were filtered out by Team Color / Roster.
     var filteredOutPhotoCount: Int {
         imageURLs.filter { url in
-            guard let raw = resultsByURL[url], raw.hasDetections else { return false }
+            guard let raw = baseResult(for: url), raw.hasDetections else { return false }
             return effectiveResult(for: url)?.hasDetections == false
         }.count
     }
 
-    /// Photos where Vision truly detected 0 jersey numbers.
+    /// Photos where Vision + Burst Sync truly detected 0 jersey numbers.
     var undetectedPhotoCount: Int {
         imageURLs.filter { url in
-            guard let raw = resultsByURL[url] else { return false }
+            guard let raw = baseResult(for: url) else { return false }
             return !raw.hasDetections
         }.count
     }
 
-    /// Detections on `url` that were read by Vision but hidden by the active Team Color / Roster filter.
+    /// Detections on `url` that were read by Vision/Burst Sync but hidden by the active Team Color / Roster filter.
     func filteredOutDetections(for url: URL) -> [JerseyDetection] {
-        guard let raw = resultsByURL[url] else { return [] }
+        guard let raw = baseResult(for: url) else { return [] }
+        let suppressed = suppressedNumbersByURL[url] ?? []
         let keptIDs = Set(effectiveResult(for: url)?.detections.map(\.id) ?? [])
-        return raw.detections.filter { !keptIDs.contains($0.id) }
+        return raw.detections.filter { !keptIDs.contains($0.id) && !suppressed.contains($0.number) }
     }
 
     /// Unique detected jersey numbers with their photo counts, sorted naturally (`0, 00, 1, 2, ..., 12`).
@@ -407,12 +482,12 @@ final class TagTeamViewModel {
             return imageURLs.filter { effectiveResult(for: $0)?.hasDetections == true }
         case .filteredOut:
             return imageURLs.filter { url in
-                guard let raw = resultsByURL[url], raw.hasDetections else { return false }
+                guard let raw = baseResult(for: url), raw.hasDetections else { return false }
                 return effectiveResult(for: url)?.hasDetections == false
             }
         case .undetected:
             return imageURLs.filter { url in
-                guard let raw = resultsByURL[url] else { return false }
+                guard let raw = baseResult(for: url) else { return false }
                 return !raw.hasDetections
             }
         case .jersey(let num):
@@ -425,31 +500,66 @@ final class TagTeamViewModel {
         return effectiveResult(for: url)
     }
 
-    func setPrimaryTeamColor(from color: JerseyColor) {
-        primaryTeamColor = color
+    func setOnlyTeamColor(_ color: JerseyColor) {
+        teamColors = [color]
         teamColorFilterEnabled = true
     }
 
-    func setLiberoTeamColor(from color: JerseyColor) {
-        liberoTeamColor = color
-        liberoColorEnabled = true
+    func addTeamColor(_ color: JerseyColor) {
+        if !teamColorFilterEnabled {
+            teamColors = [color]
+            teamColorFilterEnabled = true
+            return
+        }
+        if !teamColors.contains(where: { $0.gymDistance(to: color) <= 4.0 }) {
+            teamColors.append(color)
+        }
+    }
+
+    func addBlankTeamColor() {
+        let presets: [JerseyColor] = [
+            JerseyColor(red: 132, green: 188, blue: 220), // Light blue
+            JerseyColor(red: 245, green: 245, blue: 245), // White (Libero)
+            JerseyColor(red: 18, green: 30, blue: 62),    // Dark Navy
+            JerseyColor(red: 24, green: 24, blue: 28),    // Black
+            JerseyColor(red: 195, green: 42, blue: 48),   // Red
+            JerseyColor(red: 140, green: 145, blue: 155)  // Heather Gray
+        ]
+        let nextColor = presets.first { candidate in
+            !teamColors.contains(where: { $0.gymDistance(to: candidate) <= 12.0 })
+        } ?? JerseyColor(red: 180, green: 180, blue: 185)
+        teamColors.append(nextColor)
         teamColorFilterEnabled = true
+    }
+
+    func removeTeamColor(at index: Int) {
+        guard teamColors.indices.contains(index) else { return }
+        if teamColors.count > 1 {
+            teamColors.remove(at: index)
+        } else {
+            teamColorFilterEnabled = false
+        }
+    }
+
+    func bindingForTeamColor(at index: Int) -> Binding<Color> {
+        Binding(
+            get: { [weak self] in
+                guard let self, self.teamColors.indices.contains(index) else {
+                    return .blue
+                }
+                return self.swiftUIColor(from: self.teamColors[index])
+            },
+            set: { [weak self] newColor in
+                guard let self, self.teamColors.indices.contains(index) else { return }
+                self.teamColors[index] = self.jerseyColor(from: newColor)
+            }
+        )
     }
 
     var colorToleranceLabel: String {
         if jerseyColorTolerance <= 21 { return "Strict (\(Int(round(jerseyColorTolerance))))" }
         if jerseyColorTolerance <= 33 { return "Balanced (\(Int(round(jerseyColorTolerance))))" }
         return "Wide (\(Int(round(jerseyColorTolerance))))"
-    }
-
-    var swiftUIPrimaryTeamColor: Color {
-        get { swiftUIColor(from: primaryTeamColor) }
-        set { primaryTeamColor = jerseyColor(from: newValue) }
-    }
-
-    var swiftUILiberoTeamColor: Color {
-        get { swiftUIColor(from: liberoTeamColor) }
-        set { liberoTeamColor = jerseyColor(from: newValue) }
     }
 
     private func swiftUIColor(from jc: JerseyColor) -> Color {
@@ -565,6 +675,8 @@ final class TagTeamViewModel {
         hasAnalyzedCurrentFolder = false
         inputFolder = folderURL
         resultsByURL.removeAll()
+        syncedResultsByURL.removeAll()
+        suppressedNumbersByURL.removeAll()
         thumbnails.removeAll()
         filterMode = .all
 
@@ -626,6 +738,8 @@ final class TagTeamViewModel {
         errorMessage = nil
         lastSortSummary = nil
         resultsByURL.removeAll()
+        syncedResultsByURL.removeAll()
+        suppressedNumbersByURL.removeAll()
         hasAnalyzedCurrentFolder = false
         isAnalyzing = true
         analyzeCompleted = 0
@@ -655,6 +769,7 @@ final class TagTeamViewModel {
                 for res in results {
                     vm.resultsByURL[res.sourceURL] = res
                 }
+                vm.recomputeBurstSync()
                 vm.isAnalyzing = false
                 vm.hasAnalyzedCurrentFolder = true
                 vm.lastScanDurationSeconds = CFAbsoluteTimeGetCurrent() - scanStart
@@ -690,6 +805,7 @@ final class TagTeamViewModel {
         )
 
         for num in parsed.sorted(by: JerseyNumberParser.compareNumbers) {
+            suppressedNumbersByURL[url]?.remove(num)
             if !result.uniqueNumbers.contains(num) {
                 result.detections.append(JerseyDetection(
                     number: num,
@@ -701,14 +817,18 @@ final class TagTeamViewModel {
         }
 
         resultsByURL[url] = result
+        recomputeBurstSync()
         manualJerseyInput = ""
         resignTextFieldFocus()
     }
 
     func removeJerseyNumber(_ number: String, from url: URL) {
-        guard var result = resultsByURL[url] else { return }
-        result.detections.removeAll { $0.number == number }
-        resultsByURL[url] = result
+        suppressedNumbersByURL[url, default: []].insert(number)
+        if var result = resultsByURL[url] {
+            result.detections.removeAll { $0.number == number }
+            resultsByURL[url] = result
+        }
+        recomputeBurstSync()
     }
 
     // MARK: - Sort & Tag Execution
@@ -777,7 +897,7 @@ final class TagTeamViewModel {
 
     func writeCurrentScanLog(appendingSortSummary sortSummary: SortBatchSummary? = nil) {
         guard let inputFolder, !imageURLs.isEmpty else { return }
-        let rawList = imageURLs.compactMap { resultsByURL[$0] }
+        let rawList = imageURLs.compactMap { baseResult(for: $0) }
         guard !rawList.isEmpty else { return }
         let effectiveList = imageURLs.compactMap { effectiveResult(for: $0) }
         let cfg = currentConfig

@@ -37,6 +37,7 @@ public enum RunLogger {
         lines.append("Photos Scanned   : \(rawResults.count)  (total \(String(format: "%.2fs", totalDurationSeconds)))")
         lines.append("Confidence Min   : \(Int(round(config.minConfidence * 100)))% · Min Player Height: \(Int(round(config.minPlayerHeightFraction * 100)))% · Min Focus: \(config.minSharpness <= 0.005 ? "Off" : "\(Int(round(config.minSharpness * 100)))%")")
         lines.append("Decode Mode      : \(config.fastDecodeEnabled ? "Fast Hardware Decode (3200px)" : "Full Native Resolution") · Enhanced Pass: \(config.enableEnhancedSecondPass ? "On" : "Off")")
+        lines.append("Burst Sync       : \(config.burstSyncEnabled ? String(format: "On (%.1fs window)", config.burstWindowSeconds) : "Off")")
         if !config.rosterFilter.isEmpty {
             let roster = config.rosterFilter.sorted(by: JerseyNumberParser.compareNumbers).joined(separator: ", ")
             lines.append("Roster Filter    : \(roster)")

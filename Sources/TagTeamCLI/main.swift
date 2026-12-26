@@ -153,6 +153,16 @@ struct TagTeamCLI {
             case "--full-res-decode":
                 config.fastDecodeEnabled = false
 
+            case "--no-burst-sync":
+                config.burstSyncEnabled = false
+
+            case "--burst-window":
+                let val = try nextValue(for: arg)
+                guard let num = Double(val), num >= 0.3, num <= 5.0 else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Expected 0.3–5.0 seconds (default 1.8).")
+                }
+                config.burstWindowSeconds = num
+
             case "--save-folder-log":
                 saveFolderLog = true
 
@@ -224,6 +234,7 @@ struct TagTeamCLI {
             print("  Source   : \(cmd.inputFolder.path)")
             print("  Mode     : \(cmd.dryRun ? "Analyze Only (Dry Run)" : cmd.config.fileTransferMode.displayName)")
             print("  Routing  : \(cmd.config.multiPlayerPolicy.displayName) · prefix '\(cmd.config.sanitizedFolderPrefix)'")
+            print("  Burst    : \(cmd.config.burstSyncEnabled ? String(format: "Sync On (%.1fs window)", cmd.config.burstWindowSeconds) : "Off")")
             print("  Metadata : \(cmd.config.metadataPolicy.displayName)")
             if !cmd.config.rosterFilter.isEmpty {
                 let list = cmd.config.rosterFilter.sorted(by: JerseyNumberParser.compareNumbers).joined(separator: ", ")
@@ -257,6 +268,21 @@ struct TagTeamCLI {
             }
         }
         let scanDuration = CFAbsoluteTimeGetCurrent() - scanStart
+
+        if !cmd.quiet && !cmd.jsonOutput && cmd.config.burstSyncEnabled {
+            let burstUpdates = results.compactMap { res -> (String, [String])? in
+                let synced = res.detections.filter { $0.source == .burstPropagated }.map { "#\($0.number)" }
+                return synced.isEmpty ? nil : (res.sourceURL.lastPathComponent, synced)
+            }
+            if !burstUpdates.isEmpty {
+                let totalSynced = burstUpdates.reduce(0) { $0 + $1.1.count }
+                print("")
+                print("Burst Sequence Sync bridged \(totalSynced) detection(s) across \(burstUpdates.count) frame(s):")
+                for (name, nums) in burstUpdates {
+                    print("  ↻ \(name) → +\(nums.joined(separator: ", "))")
+                }
+            }
+        }
 
         let logContent = RunLogger.formatScanReport(
             inputFolder: cmd.inputFolder,
@@ -352,6 +378,10 @@ struct TagTeamCLI {
           -c, --min-confidence <n>   Minimum OCR confidence 0.15–0.95 or 15–95 (default: 0.42)
               --min-player-height <n> Ignore distant players shorter than fraction of frame (default: 0.09)
               --no-enhanced-pass     Disable contrast-enhanced second OCR pass
+              --full-res-decode      Decode full native JPEG resolution instead of 3200px fast decode
+              --no-burst-sync        Disable deterministic EXIF burst sequence propagation
+              --burst-window <sec>   Max seconds between consecutive burst frames (0.3–5.0, default: 1.8)
+              --save-folder-log      Also save tagteam_log.txt inside the scanned photo folder
               --all-formats          Include PNG, HEIC, and TIFF in addition to JPEG
               --skip-existing        Skip files already present in destination jersey folder
               --dry-run              Analyze photos and report detected numbers without moving/copying

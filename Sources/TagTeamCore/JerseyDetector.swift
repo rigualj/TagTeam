@@ -24,10 +24,12 @@ public final class JerseyDetector: Sendable {
 
     public func analyzeImage(at url: URL, config: TagTeamConfig = TagTeamConfig()) throws -> PhotoAnalysisResult {
         let startTime = CFAbsoluteTimeGetCurrent()
-        let uprightImage = try decodeUprightCGImage(
+        let decoded = try decodeUprightCGImage(
             at: url,
             maxLongEdge: config.fastDecodeEnabled ? 3200 : nil
         )
+        let uprightImage = decoded.image
+        let captureDate = decoded.captureDate
         let imgW = uprightImage.width
         let imgH = uprightImage.height
 
@@ -38,6 +40,8 @@ public final class JerseyDetector: Sendable {
 
         var rawDetections: [JerseyDetection] = []
         rawDetections.reserveCapacity(candidates.count)
+        var rawUnidentified: [UnidentifiedPlayer] = []
+        rawUnidentified.reserveCapacity(candidates.count)
 
         for candidate in candidates {
             guard let croppedTorso = cropTorsoImage(
@@ -178,11 +182,42 @@ public final class JerseyDetector: Sendable {
                     isPrimarySubject: false,
                     source: match.source
                 ))
+            } else {
+                // Record player geometry & dominant torso color so BurstSyncEngine can safely bridge
+                // occluded/glancing frames across consecutive burst shots of the same player.
+                let torsoColor = sampleTorsoFabricColor(from: croppedTorso)
+                rawUnidentified.append(UnidentifiedPlayer(
+                    personBox: candidate.personBox,
+                    torsoBox: candidate.torsoBox,
+                    jerseyColor: torsoColor,
+                    sharpnessScore: sharpness
+                ))
             }
         }
 
         // Deduplicate overlapping detections of the same player
         var deduplicated = deduplicateDetections(rawDetections)
+
+        // Keep only unidentified players that do not overlap an already-detected player (or each other)
+        var unidentifiedPlayers: [UnidentifiedPlayer] = []
+        for candidate in rawUnidentified.sorted(by: { $0.personBox.area > $1.personBox.area }) {
+            let overlapsDetected = deduplicated.contains { det in
+                if let tb = det.torsoBox, tb.iou(with: candidate.torsoBox) > 0.35 {
+                    return true
+                }
+                if let pb = det.personBox, pb.iou(with: candidate.personBox) > 0.45 {
+                    return true
+                }
+                return false
+            }
+            if overlapsDetected { continue }
+            let overlapsUnidentified = unidentifiedPlayers.contains { existing in
+                existing.torsoBox.iou(with: candidate.torsoBox) > 0.42
+            }
+            if !overlapsUnidentified {
+                unidentifiedPlayers.append(candidate)
+            }
+        }
 
         // Identify the primary in-focus subject (weighted combination of torso size, sharpness, and confidence)
         if !deduplicated.isEmpty {
@@ -212,8 +247,10 @@ public final class JerseyDetector: Sendable {
             sourceURL: url,
             imageWidth: imgW,
             imageHeight: imgH,
+            captureDate: captureDate,
             detectedPlayerCount: candidates.count,
             detections: deduplicated,
+            unidentifiedPlayers: unidentifiedPlayers,
             durationSeconds: CFAbsoluteTimeGetCurrent() - startTime
         )
     }
@@ -907,7 +944,9 @@ public final class JerseyDetector: Sendable {
                     let aspect = Double(bw) / Double(max(1, bh))
                     let touchesEdge = (minX <= 1 || maxX >= w - 2 || minY <= 1 || maxY >= h - 2)
                     let fillRatio = Double(cnt) / Double(max(1, bw * bh))
-                    if !touchesEdge && hFrac >= 0.16 && hFrac <= 0.74 && aspect >= 0.24 && aspect <= 1.32 && fillRatio >= 0.24 && cnt >= 45 {
+                    let validStandardBlob = (aspect >= 0.24 && aspect <= 1.32 && fillRatio >= 0.24 && cnt >= 45)
+                    let validNarrowOne = (aspect >= 0.20 && aspect < 0.24 && fillRatio >= 0.36 && cnt >= 50)
+                    if !touchesEdge && hFrac >= 0.16 && hFrac <= 0.74 && (validStandardBlob || validNarrowOne) {
                         blobs.append(Blob(minX: minX, maxX: maxX, minY: minY, maxY: maxY, count: cnt))
                     }
                 }
@@ -1045,8 +1084,10 @@ public final class JerseyDetector: Sendable {
                               let normalized = JerseyNumberParser.normalizeStrictDigits(rawDigits) else {
                             continue
                         }
-                        // Reject ultra-thin vertical jersey seams/reflections misread as "1"
-                        if normalized == "1" && groupAspect < 0.30 {
+                        // Reject ultra-thin vertical jersey seams/reflections misread as "1",
+                        // while still allowing crisp narrow block "1"s with solid ink fill.
+                        let primaryFillRatio = Double(primary.count) / Double(max(1, primary.bw * primary.bh))
+                        if normalized == "1" && (groupAspect < 0.22 || (groupAspect < 0.30 && primaryFillRatio < 0.34)) {
                             continue
                         }
                         if !rosterFilter.isEmpty && !rosterFilter.contains(normalized) {
@@ -1246,13 +1287,64 @@ public final class JerseyDetector: Sendable {
         return kept
     }
 
+    /// Samples the dominant jersey fabric color from the center of a torso crop when OCR did not
+    /// locate a digit box (used by `BurstSyncEngine` to confirm same-team identity across burst frames).
+    private func sampleTorsoFabricColor(from torso: CGImage) -> JerseyColor? {
+        let sampleW = 40
+        let sampleH = 40
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        var rgba = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(torso, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+
+        struct BucketAcc { var count = 0; var rSum = 0; var gSum = 0; var bSum = 0 }
+        var buckets: [Int: BucketAcc] = [:]
+
+        // Focus on the central 55% of the torso where jersey fabric dominates
+        for y in 8..<(sampleH - 8) {
+            for x in 8..<(sampleW - 8) {
+                let i = (y * sampleW + x) * 4
+                let r = Int(rgba[i])
+                let g = Int(rgba[i + 1])
+                let b = Int(rgba[i + 2])
+                let key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+                var acc = buckets[key] ?? BucketAcc()
+                acc.count += 1
+                acc.rSum += r
+                acc.gSum += g
+                acc.bSum += b
+                buckets[key] = acc
+            }
+        }
+        guard let dominant = buckets.values.max(by: { $0.count < $1.count }), dominant.count > 0 else {
+            return nil
+        }
+        return JerseyColor(
+            red: UInt8(min(255, max(0, dominant.rSum / dominant.count))),
+            green: UInt8(min(255, max(0, dominant.gSum / dominant.count))),
+            blue: UInt8(min(255, max(0, dominant.bSum / dominant.count)))
+        )
+    }
+
     // MARK: - Upright Image Decoding
 
-    private func decodeUprightCGImage(at url: URL, maxLongEdge: Int? = nil) throws -> CGImage {
+    private func decodeUprightCGImage(at url: URL, maxLongEdge: Int? = nil) throws -> (image: CGImage, captureDate: Date?) {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             throw TagTeamError.unreadableImage(url)
         }
         let props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+        let captureDate = extractCaptureDate(from: props)
         let rawW = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
         let rawH = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
 
@@ -1266,7 +1358,7 @@ public final class JerseyDetector: Sendable {
                 kCGImageSourceShouldCacheImmediately: false
             ]
             if let fastThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
-                return fastThumb
+                return (fastThumb, captureDate)
             }
         }
 
@@ -1283,10 +1375,45 @@ public final class JerseyDetector: Sendable {
         }
 
         guard rawOrientation != 1, let cgOrientation = CGImagePropertyOrientation(rawValue: rawOrientation) else {
-            return decoded
+            return (decoded, captureDate)
         }
 
-        return applyOrientation(cgOrientation, to: decoded) ?? decoded
+        return (applyOrientation(cgOrientation, to: decoded) ?? decoded, captureDate)
+    }
+
+    /// Parses EXIF `DateTimeOriginal` (plus `SubsecTimeOriginal` for 10–30fps burst precision).
+    private func extractCaptureDate(from props: [CFString: Any]) -> Date? {
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+
+        let rawDateString = (exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
+            ?? (exif?[kCGImagePropertyExifDateTimeDigitized] as? String)
+            ?? (tiff?[kCGImagePropertyTIFFDateTime] as? String)
+
+        guard let dateStr = rawDateString?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !dateStr.isEmpty else {
+            return nil
+        }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+
+        guard var parsed = formatter.date(from: dateStr) else {
+            return nil
+        }
+
+        if let subsecRaw = (exif?[kCGImagePropertyExifSubsecTimeOriginal] as? String)
+            ?? (exif?[kCGImagePropertyExifSubsecTimeDigitized] as? String) {
+            let digits = subsecRaw.filter(\.isNumber)
+            if !digits.isEmpty, let subVal = Double(digits) {
+                let fraction = subVal / pow(10.0, Double(digits.count))
+                parsed = parsed.addingTimeInterval(fraction)
+            }
+        }
+
+        return parsed
     }
 
     private func applyOrientation(_ orientation: CGImagePropertyOrientation, to image: CGImage) -> CGImage? {

@@ -104,8 +104,27 @@ rm -f "$ZIP_PATH"
 (cd "$DIST_DIR" && ditto -c -k --sequesterRsrc --keepParent TagTeam.app "$ZIP_PATH")
 (cd "$DIST_DIR" && zip -q "$ZIP_PATH" tagteam)
 
+DMG_STAGING="$DIST_DIR/dmg-staging"
+DMG_PATH="$DIST_DIR/TagTeam-v$VERSION-macOS.dmg"
+rm -rf "$DMG_STAGING" "$DMG_PATH"
+mkdir -p "$DMG_STAGING"
+cp -R "$APP_BUNDLE" "$DMG_STAGING/"
+cp "$DIST_DIR/tagteam" "$DMG_STAGING/tagteam"
+ln -s /Applications "$DMG_STAGING/Applications"
+if hdiutil create -volname "TagTeam $VERSION" -srcfolder "$DMG_STAGING" -ov -format UDZO "$DMG_PATH" >/dev/null 2>&1; then
+    DMG_STATUS="$DMG_PATH"
+else
+    DMG_STATUS="(skipped in sandbox; run scripts/build-app.sh locally to build DMG)"
+fi
+rm -rf "$DMG_STAGING"
+
 echo ""
 echo "Build & packaging complete!"
 echo "  macOS App : $APP_BUNDLE"
 echo "  CLI Tool  : $DIST_DIR/tagteam"
+echo "  DMG       : $DMG_STATUS"
 echo "  ZIP       : $ZIP_PATH"
+echo ""
+echo "Install:"
+echo "  cp -R \"$APP_BUNDLE\" /Applications/"
+echo "  cp \"$DIST_DIR/tagteam\" /opt/homebrew/bin/tagteam"
