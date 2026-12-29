@@ -163,21 +163,7 @@ public final class BatchSorter: Sendable {
                 return true
             }
 
-            for idx in filtered.indices {
-                filtered[idx].isPrimarySubject = false
-            }
-            if !filtered.isEmpty {
-                let bestIdx = filtered.indices.max { lhsIdx, rhsIdx in
-                    let a = filtered[lhsIdx]
-                    let b = filtered[rhsIdx]
-                    let aScore = a.sharpnessScore * 0.55 + min(1.0, sqrt(a.personBox?.area ?? 0.01) * 2.2) * 0.30 + a.confidence * 0.15
-                    let bScore = b.sharpnessScore * 0.55 + min(1.0, sqrt(b.personBox?.area ?? 0.01) * 2.2) * 0.30 + b.confidence * 0.15
-                    return aScore < bScore
-                }
-                if let bestIdx {
-                    filtered[bestIdx].isPrimarySubject = true
-                }
-            }
+            JerseyDetection.markPrimaryAndSort(&filtered)
 
             if config.multiPlayerPolicy == .primarySubjectOnly {
                 let manuals = filtered.filter { $0.source == .manual }
@@ -188,13 +174,6 @@ public final class BatchSorter: Sendable {
                     }
                     filtered = kept
                 }
-            }
-
-            filtered.sort { lhs, rhs in
-                if lhs.isPrimarySubject != rhs.isPrimarySubject {
-                    return lhs.isPrimarySubject
-                }
-                return JerseyNumberParser.compareNumbers(lhs.number, rhs.number)
             }
 
             return PhotoAnalysisResult(

@@ -219,28 +219,13 @@ public final class JerseyDetector: Sendable {
             }
         }
 
-        // Identify the primary in-focus subject (weighted combination of torso size, sharpness, and confidence)
-        if !deduplicated.isEmpty {
-            let bestIndex = deduplicated.indices.max { lhsIdx, rhsIdx in
-                primaryRankScore(deduplicated[lhsIdx]) < primaryRankScore(deduplicated[rhsIdx])
-            }
-            if let bestIndex {
-                deduplicated[bestIndex].isPrimarySubject = true
-            }
-        }
+        // Identify the primary in-focus subject and sort primary-first, then numerically
+        JerseyDetection.markPrimaryAndSort(&deduplicated)
 
         // Apply multi-player policy
         if config.multiPlayerPolicy == .primarySubjectOnly,
            let primary = deduplicated.first(where: \.isPrimarySubject) {
             deduplicated = [primary]
-        }
-
-        // Sort detections cleanly: primary first, then by jersey number
-        deduplicated.sort { lhs, rhs in
-            if lhs.isPrimarySubject != rhs.isPrimarySubject {
-                return lhs.isPrimarySubject
-            }
-            return JerseyNumberParser.compareNumbers(lhs.number, rhs.number)
         }
 
         return PhotoAnalysisResult(
@@ -1255,10 +1240,7 @@ public final class JerseyDetector: Sendable {
     }
 
     internal func primaryRankScore(_ detection: JerseyDetection) -> Double {
-        let boxArea = detection.personBox?.area ?? detection.torsoBox?.area ?? 0.01
-        let areaScore = min(1.0, sqrt(boxArea) * 2.2)
-        // Prioritize optical sharpness so in-focus action subjects beat large blurry foreground passers-by
-        return detection.sharpnessScore * 0.55 + areaScore * 0.30 + detection.confidence * 0.15
+        detection.primarySubjectRankScore
     }
 
     internal func deduplicateDetections(_ detections: [JerseyDetection]) -> [JerseyDetection] {

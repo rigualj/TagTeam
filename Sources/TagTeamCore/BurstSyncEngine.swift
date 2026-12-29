@@ -168,25 +168,7 @@ public enum BurstSyncEngine {
                         .filter { !consumedUnidentifiedIndices.contains($0.offset) }
                         .map(\.element)
 
-                    for i in dstRes.detections.indices {
-                        dstRes.detections[i].isPrimarySubject = false
-                    }
-                    if let bestPrimaryIdx = dstRes.detections.indices.max(by: { lhsIdx, rhsIdx in
-                        let a = dstRes.detections[lhsIdx]
-                        let b = dstRes.detections[rhsIdx]
-                        let aScore = a.sharpnessScore * 0.55 + min(1.0, sqrt(a.personBox?.area ?? 0.01) * 2.2) * 0.30 + a.confidence * 0.15
-                        let bScore = b.sharpnessScore * 0.55 + min(1.0, sqrt(b.personBox?.area ?? 0.01) * 2.2) * 0.30 + b.confidence * 0.15
-                        return aScore < bScore
-                    }) {
-                        dstRes.detections[bestPrimaryIdx].isPrimarySubject = true
-                    }
-
-                    dstRes.detections.sort { lhs, rhs in
-                        if lhs.isPrimarySubject != rhs.isPrimarySubject {
-                            return lhs.isPrimarySubject
-                        }
-                        return JerseyNumberParser.compareNumbers(lhs.number, rhs.number)
-                    }
+                    JerseyDetection.markPrimaryAndSort(&dstRes.detections)
                     updated[dstItem.originalIndex] = dstRes
                 }
             }

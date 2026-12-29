@@ -1001,7 +1001,7 @@ struct ContentView: View {
         case .skipExisting:
             return "Safe default: never overwrites hand-edited files already in jersey folders."
         case .rename:
-            return "Keeps existing files untouched and saves numbered copies (_2, _3)."
+            return "Keeps existing files untouched and saves numbered copies (_2, _3). Re-running on the same folder creates new copies of every matched photo."
         case .overwrite:
             return "Warning: replaces existing files with the same name inside jersey folders."
         }

@@ -213,6 +213,32 @@ public struct JerseyDetection: Sendable, Codable, Equatable, Hashable, Identifia
         self.isPrimarySubject = isPrimarySubject
         self.source = source
     }
+
+    /// Focus-weighted primary-subject score prioritizing optical sharpness over raw box size
+    /// so in-focus action subjects beat large blurry foreground passers-by.
+    public var primarySubjectRankScore: Double {
+        let boxArea = personBox?.area ?? torsoBox?.area ?? 0.01
+        let areaScore = min(1.0, sqrt(boxArea) * 2.2)
+        return sharpnessScore * 0.55 + areaScore * 0.30 + confidence * 0.15
+    }
+
+    /// Marks the highest-scoring detection as `isPrimarySubject` and sorts primary-first, then numerically.
+    public static func markPrimaryAndSort(_ detections: inout [JerseyDetection]) {
+        for idx in detections.indices {
+            detections[idx].isPrimarySubject = false
+        }
+        if let bestIdx = detections.indices.max(by: {
+            detections[$0].primarySubjectRankScore < detections[$1].primarySubjectRankScore
+        }) {
+            detections[bestIdx].isPrimarySubject = true
+        }
+        detections.sort { lhs, rhs in
+            if lhs.isPrimarySubject != rhs.isPrimarySubject {
+                return lhs.isPrimarySubject
+            }
+            return JerseyNumberParser.compareNumbers(lhs.number, rhs.number)
+        }
+    }
 }
 
 /// A detected player torso in a photo whose jersey number wasn't read directly by OCR on this frame
