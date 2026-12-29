@@ -139,12 +139,84 @@ public final class BatchSorter: Sendable {
         return results
     }
 
+    /// Applies team jersey color, roster, and multi-player policies cleanly on top of raw (or burst-synced)
+    /// analysis results, preserving original order and re-ranking the primary subject per photo.
+    public static func applyFilters(
+        to results: [PhotoAnalysisResult],
+        config: TagTeamConfig
+    ) -> [PhotoAnalysisResult] {
+        let roster = config.rosterFilter
+        let colors = config.teamJerseyColors
+        let tol = config.jerseyColorTolerance
+
+        return results.map { raw in
+            var filtered = raw.detections.filter { det in
+                if det.source == .manual { return true }
+                if !roster.isEmpty && !roster.contains(det.number) {
+                    return false
+                }
+                if !colors.isEmpty, let jc = det.jerseyColor {
+                    if !jc.matches(anyOf: colors, tolerance: tol) {
+                        return false
+                    }
+                }
+                return true
+            }
+
+            JerseyDetection.markPrimaryAndSort(&filtered)
+
+            if config.multiPlayerPolicy == .primarySubjectOnly {
+                let manuals = filtered.filter { $0.source == .manual }
+                if let primary = filtered.first(where: \.isPrimarySubject) {
+                    var kept = [primary]
+                    for m in manuals where m.id != primary.id {
+                        kept.append(m)
+                    }
+                    filtered = kept
+                }
+            }
+
+            return PhotoAnalysisResult(
+                sourceURL: raw.sourceURL,
+                imageWidth: raw.imageWidth,
+                imageHeight: raw.imageHeight,
+                captureDate: raw.captureDate,
+                detectedPlayerCount: raw.detectedPlayerCount,
+                detections: filtered,
+                unidentifiedPlayers: raw.unidentifiedPlayers,
+                durationSeconds: raw.durationSeconds,
+                errorDescription: raw.errorDescription
+            )
+        }
+    }
+
+    /// Computes a collision-free destination URL (`photo_2.jpg`, `photo_3.jpg`, ...) when `.rename` policy is active.
+    public static func uniqueDestinationURL(for desiredURL: URL, fileManager: FileManager = .default) -> (url: URL, wasRenamed: Bool) {
+        guard fileManager.fileExists(atPath: desiredURL.path) else {
+            return (desiredURL, false)
+        }
+        let folder = desiredURL.deletingLastPathComponent()
+        let ext = desiredURL.pathExtension
+        let stem = desiredURL.deletingPathExtension().lastPathComponent
+
+        for suffix in 2...9999 {
+            let fileName = ext.isEmpty ? "\(stem)_\(suffix)" : "\(stem)_\(suffix).\(ext)"
+            let candidate = folder.appendingPathComponent(fileName, isDirectory: false)
+            if !fileManager.fileExists(atPath: candidate.path) {
+                return (candidate, true)
+            }
+        }
+        let fallbackName = ext.isEmpty ? "\(stem)_\(UUID().uuidString.prefix(6))" : "\(stem)_\(UUID().uuidString.prefix(6)).\(ext)"
+        return (folder.appendingPathComponent(fallbackName, isDirectory: false), true)
+    }
+
     /// Sorts analyzed (and optionally user-edited) results into `<inputFolder>/<prefix><number>/` subfolders
-    /// and applies the chosen lossless metadata policy. Undetected photos are left completely untouched.
+    /// and applies the chosen lossless metadata and existing-file conflict policies. Undetected photos are left completely untouched.
     public func sortAndTag(
         results: [PhotoAnalysisResult],
         in inputFolder: URL,
         config: TagTeamConfig,
+        filteredOutURLs: Set<URL> = [],
         onProgress: (@Sendable (SortProgress) -> Void)? = nil
     ) async throws -> SortBatchSummary {
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -160,12 +232,16 @@ public final class BatchSorter: Sendable {
 
             let assignedNumbers = item.uniqueNumbers
             guard !assignedNumbers.isEmpty else {
+                let wasFiltered = filteredOutURLs.contains(item.sourceURL)
                 outcomes.append(PhotoSortOutcome(
                     sourceURL: item.sourceURL,
                     assignedNumbers: [],
                     destinationURLs: [],
-                    skippedUndetected: true,
+                    skippedUndetected: !wasFiltered,
+                    filteredOut: wasFiltered,
                     skippedExisting: false,
+                    skippedExistingCount: 0,
+                    renamedCount: 0,
                     metadataTagged: false,
                     errorDescription: nil
                 ))
@@ -179,22 +255,51 @@ public final class BatchSorter: Sendable {
 
             do {
                 var targetDirs: [URL] = []
-                var destURLs: [URL] = []
+                var desiredURLs: [URL] = []
                 for num in assignedNumbers {
                     let dir = inputFolder.appendingPathComponent(config.subfolderName(for: num), isDirectory: true)
                     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
                     createdFoldersSet.insert(dir)
                     targetDirs.append(dir)
-                    destURLs.append(dir.appendingPathComponent(item.sourceURL.lastPathComponent, isDirectory: false))
+                    desiredURLs.append(dir.appendingPathComponent(item.sourceURL.lastPathComponent, isDirectory: false))
                 }
 
-                if config.skipExisting && destURLs.allSatisfy({ fm.fileExists(atPath: $0.path) }) {
+                // Resolve destination URLs according to the explicit FileConflictPolicy
+                var destURLsToWrite: [URL] = []
+                var skippedExistingForPhoto = 0
+                var renamedForPhoto = 0
+
+                switch config.conflictPolicy {
+                case .skipExisting:
+                    for desired in desiredURLs {
+                        if fm.fileExists(atPath: desired.path) {
+                            skippedExistingForPhoto += 1
+                        } else {
+                            destURLsToWrite.append(desired)
+                        }
+                    }
+                case .rename:
+                    for desired in desiredURLs {
+                        let resolved = Self.uniqueDestinationURL(for: desired, fileManager: fm)
+                        if resolved.wasRenamed {
+                            renamedForPhoto += 1
+                        }
+                        destURLsToWrite.append(resolved.url)
+                    }
+                case .overwrite:
+                    destURLsToWrite = desiredURLs
+                }
+
+                if destURLsToWrite.isEmpty {
                     outcomes.append(PhotoSortOutcome(
                         sourceURL: item.sourceURL,
                         assignedNumbers: assignedNumbers,
-                        destinationURLs: destURLs,
+                        destinationURLs: [],
                         skippedUndetected: false,
+                        filteredOut: false,
                         skippedExisting: true,
+                        skippedExistingCount: skippedExistingForPhoto,
+                        renamedCount: 0,
                         metadataTagged: false,
                         errorDescription: nil
                     ))
@@ -211,7 +316,7 @@ public final class BatchSorter: Sendable {
                 var didTagMetadata = false
 
                 // Write first sorted destination (with lossless IPTC/EXIF injection if enabled)
-                let firstDest = destURLs[0]
+                let firstDest = destURLsToWrite[0]
                 if shouldEmbedIPTC {
                     try MetadataTagger.copyLosslesslyWithJerseyMetadata(
                         from: item.sourceURL,
@@ -221,19 +326,23 @@ public final class BatchSorter: Sendable {
                     )
                     didTagMetadata = true
                 } else {
-                    try? fm.removeItem(at: firstDest)
+                    if config.conflictPolicy == .overwrite {
+                        try? fm.removeItem(at: firstDest)
+                    }
                     try fm.copyItem(at: item.sourceURL, to: firstDest)
                 }
 
                 // For additional player folders on multi-player shots, APFS copy-on-write clone from `firstDest`
                 // so extra copies take 0 additional disk space AND already carry all lossless jersey tags!
-                for secondaryDest in destURLs.dropFirst() {
-                    try? fm.removeItem(at: secondaryDest)
+                for secondaryDest in destURLsToWrite.dropFirst() {
+                    if config.conflictPolicy == .overwrite {
+                        try? fm.removeItem(at: secondaryDest)
+                    }
                     try fm.copyItem(at: firstDest, to: secondaryDest)
                 }
 
                 if shouldWriteXMP {
-                    for dest in destURLs {
+                    for dest in destURLsToWrite {
                         _ = try MetadataTagger.writeXMPSidecar(
                             for: dest,
                             numbers: assignedNumbers,
@@ -243,17 +352,24 @@ public final class BatchSorter: Sendable {
                     didTagMetadata = true
                 }
 
-                // Safe Move mode: only remove original after ALL destination copies succeeded
-                if config.fileTransferMode == .move && destURLs.allSatisfy({ fm.fileExists(atPath: $0.path) }) {
+                // Safe Move mode: only remove original when EVERY target folder received a fresh verified copy
+                // (never delete the original if a conflict caused any destination to be skipped!)
+                if config.fileTransferMode == .move,
+                   skippedExistingForPhoto == 0,
+                   destURLsToWrite.count == assignedNumbers.count,
+                   destURLsToWrite.allSatisfy({ fm.fileExists(atPath: $0.path) }) {
                     try fm.removeItem(at: item.sourceURL)
                 }
 
                 outcomes.append(PhotoSortOutcome(
                     sourceURL: item.sourceURL,
                     assignedNumbers: assignedNumbers,
-                    destinationURLs: destURLs,
+                    destinationURLs: destURLsToWrite,
                     skippedUndetected: false,
+                    filteredOut: false,
                     skippedExisting: false,
+                    skippedExistingCount: skippedExistingForPhoto,
+                    renamedCount: renamedForPhoto,
                     metadataTagged: didTagMetadata,
                     errorDescription: nil
                 ))
@@ -263,7 +379,10 @@ public final class BatchSorter: Sendable {
                     assignedNumbers: assignedNumbers,
                     destinationURLs: [],
                     skippedUndetected: false,
+                    filteredOut: false,
                     skippedExisting: false,
+                    skippedExistingCount: 0,
+                    renamedCount: 0,
                     metadataTagged: false,
                     errorDescription: error.localizedDescription
                 ))

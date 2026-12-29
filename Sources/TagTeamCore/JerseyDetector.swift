@@ -219,28 +219,13 @@ public final class JerseyDetector: Sendable {
             }
         }
 
-        // Identify the primary in-focus subject (weighted combination of torso size, sharpness, and confidence)
-        if !deduplicated.isEmpty {
-            let bestIndex = deduplicated.indices.max { lhsIdx, rhsIdx in
-                primaryRankScore(deduplicated[lhsIdx]) < primaryRankScore(deduplicated[rhsIdx])
-            }
-            if let bestIndex {
-                deduplicated[bestIndex].isPrimarySubject = true
-            }
-        }
+        // Identify the primary in-focus subject and sort primary-first, then numerically
+        JerseyDetection.markPrimaryAndSort(&deduplicated)
 
         // Apply multi-player policy
         if config.multiPlayerPolicy == .primarySubjectOnly,
            let primary = deduplicated.first(where: \.isPrimarySubject) {
             deduplicated = [primary]
-        }
-
-        // Sort detections cleanly: primary first, then by jersey number
-        deduplicated.sort { lhs, rhs in
-            if lhs.isPrimarySubject != rhs.isPrimarySubject {
-                return lhs.isPrimarySubject
-            }
-            return JerseyNumberParser.compareNumbers(lhs.number, rhs.number)
         }
 
         return PhotoAnalysisResult(
@@ -602,7 +587,7 @@ public final class JerseyDetector: Sendable {
 
     /// Deterministic local-contrast stretched grayscale image (auto-levels 2%–98% + subtle edge boost)
     /// to help Vision read low-contrast numbers on dark jerseys or through volleyball nets.
-    private func makeContrastEnhancedImage(from torsoImage: CGImage) -> CGImage? {
+    internal func makeContrastEnhancedImage(from torsoImage: CGImage) -> CGImage? {
         let w = torsoImage.width
         let h = torsoImage.height
         guard w >= 16, h >= 16 else { return nil }
@@ -1124,7 +1109,7 @@ public final class JerseyDetector: Sendable {
 
     /// Samples the dominant jersey fabric sRGB color from a tight ring strictly OUTSIDE `textBox`
     /// in `fullImage`—preventing wide 2-digit numbers (like `#10`) or black net mesh from skewing shirt color.
-    private func sampleDominantJerseyColor(
+    internal func sampleDominantJerseyColor(
         in fullImage: CGImage,
         aroundTextBox textBox: NormalizedRect,
         fallbackTorso: CGImage
@@ -1213,7 +1198,7 @@ public final class JerseyDetector: Sendable {
         )
     }
 
-    private func computeSharpnessScore(of image: CGImage) -> Double {
+    internal func computeSharpnessScore(of image: CGImage) -> Double {
         let targetW = min(image.width, 160)
         let targetH = max(8, Int((Double(image.height) * Double(targetW) / Double(max(1, image.width))).rounded()))
         let graySpace = CGColorSpaceCreateDeviceGray()
@@ -1254,14 +1239,11 @@ public final class JerseyDetector: Sendable {
         return min(1.0, sqrt(sumSq / Double(count)) * 5.0)
     }
 
-    private func primaryRankScore(_ detection: JerseyDetection) -> Double {
-        let boxArea = detection.personBox?.area ?? detection.torsoBox?.area ?? 0.01
-        let areaScore = min(1.0, sqrt(boxArea) * 2.2)
-        // Prioritize optical sharpness so in-focus action subjects beat large blurry foreground passers-by
-        return detection.sharpnessScore * 0.55 + areaScore * 0.30 + detection.confidence * 0.15
+    internal func primaryRankScore(_ detection: JerseyDetection) -> Double {
+        detection.primarySubjectRankScore
     }
 
-    private func deduplicateDetections(_ detections: [JerseyDetection]) -> [JerseyDetection] {
+    internal func deduplicateDetections(_ detections: [JerseyDetection]) -> [JerseyDetection] {
         let sorted = detections.sorted { $0.confidence > $1.confidence }
         var kept: [JerseyDetection] = []
 
@@ -1289,7 +1271,7 @@ public final class JerseyDetector: Sendable {
 
     /// Samples the dominant jersey fabric color from the center of a torso crop when OCR did not
     /// locate a digit box (used by `BurstSyncEngine` to confirm same-team identity across burst frames).
-    private func sampleTorsoFabricColor(from torso: CGImage) -> JerseyColor? {
+    internal func sampleTorsoFabricColor(from torso: CGImage) -> JerseyColor? {
         let sampleW = 40
         let sampleH = 40
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -1382,7 +1364,7 @@ public final class JerseyDetector: Sendable {
     }
 
     /// Parses EXIF `DateTimeOriginal` (plus `SubsecTimeOriginal` for 10–30fps burst precision).
-    private func extractCaptureDate(from props: [CFString: Any]) -> Date? {
+    internal func extractCaptureDate(from props: [CFString: Any]) -> Date? {
         let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
         let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
 

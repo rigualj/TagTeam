@@ -213,6 +213,32 @@ public struct JerseyDetection: Sendable, Codable, Equatable, Hashable, Identifia
         self.isPrimarySubject = isPrimarySubject
         self.source = source
     }
+
+    /// Focus-weighted primary-subject score prioritizing optical sharpness over raw box size
+    /// so in-focus action subjects beat large blurry foreground passers-by.
+    public var primarySubjectRankScore: Double {
+        let boxArea = personBox?.area ?? torsoBox?.area ?? 0.01
+        let areaScore = min(1.0, sqrt(boxArea) * 2.2)
+        return sharpnessScore * 0.55 + areaScore * 0.30 + confidence * 0.15
+    }
+
+    /// Marks the highest-scoring detection as `isPrimarySubject` and sorts primary-first, then numerically.
+    public static func markPrimaryAndSort(_ detections: inout [JerseyDetection]) {
+        for idx in detections.indices {
+            detections[idx].isPrimarySubject = false
+        }
+        if let bestIdx = detections.indices.max(by: {
+            detections[$0].primarySubjectRankScore < detections[$1].primarySubjectRankScore
+        }) {
+            detections[bestIdx].isPrimarySubject = true
+        }
+        detections.sort { lhs, rhs in
+            if lhs.isPrimarySubject != rhs.isPrimarySubject {
+                return lhs.isPrimarySubject
+            }
+            return JerseyNumberParser.compareNumbers(lhs.number, rhs.number)
+        }
+    }
 }
 
 /// A detected player torso in a photo whose jersey number wasn't read directly by OCR on this frame
@@ -338,6 +364,35 @@ public enum MultiPlayerPolicy: String, Sendable, Codable, CaseIterable, Identifi
     }
 }
 
+/// What to do when a sorted destination file already exists inside a `jersey_XX/` subfolder.
+public enum FileConflictPolicy: String, Sendable, Codable, CaseIterable, Identifiable, Hashable {
+    /// Never overwrite existing files in destination jersey folders (safe default).
+    case skipExisting = "skip"
+    /// Keep existing files untouched and save a numbered copy (`IMG_001_2.jpg`, `_3`, ...).
+    case rename = "rename"
+    /// Explicitly replace existing files in destination jersey folders.
+    case overwrite = "overwrite"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .skipExisting: return "Skip Existing (Safe Default)"
+        case .rename: return "Keep Both (Rename _2, _3)"
+        case .overwrite: return "Overwrite Existing"
+        }
+    }
+
+    public static func parse(_ raw: String) -> FileConflictPolicy? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "skip", "safe", "keep-existing": return .skipExisting
+        case "rename", "keep-both", "number", "suffix": return .rename
+        case "overwrite", "replace", "force": return .overwrite
+        default: return nil
+        }
+    }
+}
+
 /// How detected jersey tags are written into image metadata.
 public enum MetadataTagPolicy: String, Sendable, Codable, CaseIterable, Identifiable, Hashable {
     /// Losslessly injects IPTC Keywords (`jersey_12`, `#12`) + EXIF UserComment into sorted JPEGs without re-encoding pixels.
@@ -392,8 +447,13 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
     public var metadataPolicy: MetadataTagPolicy
     /// Include PNG, HEIC, and TIFF in addition to JPEG.
     public var includeAllImageFormats: Bool
-    /// Skip writing to destination subfolder if file already exists there.
-    public var skipExisting: Bool
+    /// How to handle files that already exist in a destination `jersey_XX/` subfolder (defaults to `.skipExisting` so hand-edited copies are never quietly overwritten).
+    public var conflictPolicy: FileConflictPolicy
+    /// Backwards-compatible convenience accessor mirroring `conflictPolicy == .skipExisting`.
+    public var skipExisting: Bool {
+        get { conflictPolicy == .skipExisting }
+        set { conflictPolicy = newValue ? .skipExisting : .overwrite }
+    }
     /// When true, runs a second deterministic contrast-boosted OCR pass if the first torso pass finds nothing (helps through volleyball nets).
     public var enableEnhancedSecondPass: Bool
     /// When true (default), uses hardware-accelerated 3200px JPEG decoding during analysis (3x-4x faster & much lower RAM on 26-61MP files; Sort & Tag still uses full-res originals).
@@ -415,7 +475,7 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
         fileTransferMode: FileTransferMode = .copyClone,
         metadataPolicy: MetadataTagPolicy = .embedLosslessIPTCAndEXIF,
         includeAllImageFormats: Bool = false,
-        skipExisting: Bool = false,
+        conflictPolicy: FileConflictPolicy = .skipExisting,
         enableEnhancedSecondPass: Bool = true,
         fastDecodeEnabled: Bool = true,
         burstSyncEnabled: Bool = true,
@@ -432,7 +492,7 @@ public struct TagTeamConfig: Sendable, Codable, Equatable {
         self.fileTransferMode = fileTransferMode
         self.metadataPolicy = metadataPolicy
         self.includeAllImageFormats = includeAllImageFormats
-        self.skipExisting = skipExisting
+        self.conflictPolicy = conflictPolicy
         self.enableEnhancedSecondPass = enableEnhancedSecondPass
         self.fastDecodeEnabled = fastDecodeEnabled
         self.burstSyncEnabled = burstSyncEnabled
@@ -473,9 +533,36 @@ public struct PhotoSortOutcome: Sendable, Equatable {
     public let assignedNumbers: [String]
     public let destinationURLs: [URL]
     public let skippedUndetected: Bool
+    public let filteredOut: Bool
     public let skippedExisting: Bool
+    public let skippedExistingCount: Int
+    public let renamedCount: Int
     public let metadataTagged: Bool
     public let errorDescription: String?
+
+    public init(
+        sourceURL: URL,
+        assignedNumbers: [String],
+        destinationURLs: [URL],
+        skippedUndetected: Bool,
+        filteredOut: Bool = false,
+        skippedExisting: Bool,
+        skippedExistingCount: Int = 0,
+        renamedCount: Int = 0,
+        metadataTagged: Bool,
+        errorDescription: String?
+    ) {
+        self.sourceURL = sourceURL
+        self.assignedNumbers = assignedNumbers
+        self.destinationURLs = destinationURLs
+        self.skippedUndetected = skippedUndetected
+        self.filteredOut = filteredOut
+        self.skippedExisting = skippedExisting
+        self.skippedExistingCount = skippedExistingCount
+        self.renamedCount = renamedCount
+        self.metadataTagged = metadataTagged
+        self.errorDescription = errorDescription
+    }
 }
 
 /// Summary of a complete Sort & Tag batch run.
@@ -486,15 +573,31 @@ public struct SortBatchSummary: Sendable, Equatable {
     public let totalDurationSeconds: Double
 
     public var sortedPhotoCount: Int {
-        outcomes.filter { !$0.skippedUndetected && $0.errorDescription == nil }.count
+        outcomes.filter { !$0.skippedUndetected && !$0.filteredOut && !$0.skippedExisting && $0.errorDescription == nil }.count
     }
 
     public var totalFilesWritten: Int {
-        outcomes.reduce(0) { $0 + $1.destinationURLs.count }
+        outcomes.reduce(0) { $0 + ($1.skippedExisting ? 0 : $1.destinationURLs.count) }
+    }
+
+    public var filteredOutSkippedCount: Int {
+        outcomes.filter(\.filteredOut).count
     }
 
     public var undetectedSkippedCount: Int {
-        outcomes.filter(\.skippedUndetected).count
+        outcomes.filter { $0.skippedUndetected && !$0.filteredOut }.count
+    }
+
+    public var skippedExistingPhotoCount: Int {
+        outcomes.filter { $0.skippedExisting || $0.skippedExistingCount > 0 }.count
+    }
+
+    public var skippedExistingFileCount: Int {
+        outcomes.reduce(0) { $0 + $1.skippedExistingCount }
+    }
+
+    public var renamedFileCount: Int {
+        outcomes.reduce(0) { $0 + $1.renamedCount }
     }
 
     public var failedCount: Int {
