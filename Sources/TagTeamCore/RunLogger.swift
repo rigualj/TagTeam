@@ -137,13 +137,25 @@ public enum RunLogger {
         var lines: [String] = []
         lines.append("--------------------------------------------------------------------------------")
         lines.append("[\(dateString)] Sort & Tag Execution")
-        lines.append("Action   : \(config.fileTransferMode.displayName) · Metadata: \(config.metadataPolicy.displayName)")
+        lines.append("Action   : \(config.fileTransferMode.displayName) · Conflicts: \(config.conflictPolicy.displayName) · Metadata: \(config.metadataPolicy.displayName)")
+        var extras: [String] = []
+        if summary.filteredOutSkippedCount > 0 {
+            extras.append("\(summary.filteredOutSkippedCount) filtered out")
+        }
+        if summary.skippedExistingFileCount > 0 {
+            extras.append("\(summary.skippedExistingFileCount) existing skipped")
+        }
+        if summary.renamedFileCount > 0 {
+            extras.append("\(summary.renamedFileCount) renamed")
+        }
+        let extraSuffix = extras.isEmpty ? "" : ", " + extras.joined(separator: ", ")
         lines.append(String(
-            format: "Result   : %d photo(s) sorted (%d file(s) written across %d folder(s)), %d undetected left intact, %d failed (%.2fs)",
+            format: "Result   : %d photo(s) sorted (%d file(s) written across %d folder(s)), %d undetected left intact%@, %d failed (%.2fs)",
             summary.sortedPhotoCount,
             summary.totalFilesWritten,
             summary.createdFolders.count,
             summary.undetectedSkippedCount,
+            extraSuffix,
             summary.failedCount,
             summary.totalDurationSeconds
         ))
@@ -151,16 +163,20 @@ public enum RunLogger {
         for outcome in summary.outcomes {
             let name = outcome.sourceURL.lastPathComponent
             if let err = outcome.errorDescription {
-                lines.append("  FAILED  \(name) · \(err)")
+                lines.append("  FAILED   \(name) · \(err)")
+            } else if outcome.filteredOut {
+                lines.append("  FILTERED \(name) (filtered out by team color/roster — left intact)")
             } else if outcome.skippedUndetected {
-                lines.append("  SKIPPED \(name) (no number found — left intact)")
+                lines.append("  SKIPPED  \(name) (no number found — left intact)")
             } else if outcome.skippedExisting {
-                lines.append("  EXISTS  \(name) -> \(outcome.assignedNumbers.map { config.subfolderName(for: $0) }.joined(separator: ", "))")
+                lines.append("  EXISTS   \(name) -> \(outcome.assignedNumbers.map { config.subfolderName(for: $0) }.joined(separator: ", ")) (existing file kept untouched)")
             } else {
-                let verb = config.fileTransferMode == .move ? "MOVED  " : "COPIED "
-                let targets = outcome.assignedNumbers.map { config.subfolderName(for: $0) + "/" }.joined(separator: ", ")
+                let verb = config.fileTransferMode == .move ? "MOVED   " : "COPIED  "
+                let targets = outcome.destinationURLs.map { "\($0.deletingLastPathComponent().lastPathComponent)/\($0.lastPathComponent)" }.joined(separator: ", ")
                 let metaNote = outcome.metadataTagged ? " [metadata tagged]" : ""
-                lines.append("  \(verb) \(name) -> \(targets)\(metaNote)")
+                let renameNote = outcome.renamedCount > 0 ? " [\(outcome.renamedCount) renamed]" : ""
+                let existNote = outcome.skippedExistingCount > 0 ? " [\(outcome.skippedExistingCount) existing skipped]" : ""
+                lines.append("  \(verb) \(name) -> \(targets)\(metaNote)\(renameNote)\(existNote)")
             }
         }
         lines.append("")

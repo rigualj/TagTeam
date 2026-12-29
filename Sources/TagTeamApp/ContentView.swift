@@ -382,8 +382,20 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Toggle("Skip files already present in jersey folders", isOn: $viewModel.skipExisting)
-                .font(.caption)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Existing Files")
+                    .font(.subheadline)
+                Picker("Existing Files Policy", selection: $viewModel.conflictPolicy) {
+                    ForEach(FileConflictPolicy.allCases) { policy in
+                        Text(policy.displayName).tag(policy)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                Text(conflictPolicyHelpText)
+                    .font(.caption2)
+                    .foregroundStyle(viewModel.conflictPolicy == .overwrite ? .orange : .secondary)
+            }
 
             Toggle("Also save tagteam_log.txt in photo folder", isOn: $viewModel.saveLogInPhotoFolder)
                 .font(.caption)
@@ -482,7 +494,7 @@ struct ContentView: View {
                             summary.totalDurationSeconds
                         ))
                         .font(.caption.weight(.medium))
-                        Text("\(summary.createdFolders.count) folder\(summary.createdFolders.count == 1 ? "" : "s") · \(summary.undetectedSkippedCount) skipped")
+                        Text(sortSummaryBreakdownText(summary))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -980,6 +992,36 @@ struct ContentView: View {
         }
         .frame(height: 128)
         .background(Color(nsColor: NSColor(calibratedWhite: 0.14, alpha: 1.0)))
+    }
+
+    // MARK: - Helper Text
+
+    private var conflictPolicyHelpText: String {
+        switch viewModel.conflictPolicy {
+        case .skipExisting:
+            return "Safe default: never overwrites hand-edited files already in jersey folders."
+        case .rename:
+            return "Keeps existing files untouched and saves numbered copies (_2, _3)."
+        case .overwrite:
+            return "Warning: replaces existing files with the same name inside jersey folders."
+        }
+    }
+
+    private func sortSummaryBreakdownText(_ summary: SortBatchSummary) -> String {
+        var parts: [String] = [
+            "\(summary.createdFolders.count) folder\(summary.createdFolders.count == 1 ? "" : "s")"
+        ]
+        if summary.filteredOutSkippedCount > 0 {
+            parts.append("\(summary.filteredOutSkippedCount) filtered")
+        }
+        parts.append("\(summary.undetectedSkippedCount) undetected")
+        if summary.skippedExistingFileCount > 0 {
+            parts.append("\(summary.skippedExistingFileCount) existing skipped")
+        }
+        if summary.renamedFileCount > 0 {
+            parts.append("\(summary.renamedFileCount) renamed")
+        }
+        return parts.joined(separator: " · ")
     }
 
     // MARK: - Drag and Drop Helper

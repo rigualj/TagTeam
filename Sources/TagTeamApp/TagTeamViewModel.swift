@@ -45,7 +45,8 @@ private struct PersistedTagTeamPreferences: Codable {
     var burstWindowSeconds: Double?
     var saveLogInPhotoFolder: Bool?
     var includeAllImageFormats: Bool
-    var skipExisting: Bool
+    var conflictPolicy: FileConflictPolicy?
+    var skipExisting: Bool?
     var showBoundingBoxes: Bool
     var showTorsoBoxes: Bool
 }
@@ -145,7 +146,7 @@ final class TagTeamViewModel {
             }
         }
     }
-    var skipExisting: Bool = false {
+    var conflictPolicy: FileConflictPolicy = .skipExisting {
         didSet { savePreferences() }
     }
 
@@ -229,7 +230,11 @@ final class TagTeamViewModel {
             saveLogInPhotoFolder = savedLocalLog
         }
         includeAllImageFormats = prefs.includeAllImageFormats
-        skipExisting = prefs.skipExisting
+        if let savedConflict = prefs.conflictPolicy {
+            conflictPolicy = savedConflict
+        } else {
+            conflictPolicy = .skipExisting
+        }
         showBoundingBoxes = prefs.showBoundingBoxes
         showTorsoBoxes = prefs.showTorsoBoxes
     }
@@ -257,7 +262,8 @@ final class TagTeamViewModel {
             burstWindowSeconds: burstWindowSeconds,
             saveLogInPhotoFolder: saveLogInPhotoFolder,
             includeAllImageFormats: includeAllImageFormats,
-            skipExisting: skipExisting,
+            conflictPolicy: conflictPolicy,
+            skipExisting: conflictPolicy == .skipExisting,
             showBoundingBoxes: showBoundingBoxes,
             showTorsoBoxes: showTorsoBoxes
         )
@@ -288,7 +294,7 @@ final class TagTeamViewModel {
             fileTransferMode: fileTransferMode,
             metadataPolicy: metadataPolicy,
             includeAllImageFormats: includeAllImageFormats,
-            skipExisting: skipExisting,
+            conflictPolicy: conflictPolicy,
             enableEnhancedSecondPass: enableEnhancedSecondPass,
             fastDecodeEnabled: fastDecodeEnabled,
             burstSyncEnabled: false,
@@ -309,7 +315,7 @@ final class TagTeamViewModel {
             fileTransferMode: fileTransferMode,
             metadataPolicy: metadataPolicy,
             includeAllImageFormats: includeAllImageFormats,
-            skipExisting: skipExisting,
+            conflictPolicy: conflictPolicy,
             enableEnhancedSecondPass: enableEnhancedSecondPass,
             fastDecodeEnabled: fastDecodeEnabled,
             burstSyncEnabled: burstSyncEnabled,
@@ -837,6 +843,10 @@ final class TagTeamViewModel {
         guard let inputFolder, !orderedResults.isEmpty, !isAnalyzing, !isSorting else { return }
 
         let resultsToSort = orderedResults
+        let filteredURLsSet = Set(imageURLs.filter { url in
+            guard let raw = baseResult(for: url), raw.hasDetections else { return false }
+            return effectiveResult(for: url)?.hasDetections == false
+        })
         let config = currentConfig
         let batchSorter = sorter
 
@@ -853,7 +863,8 @@ final class TagTeamViewModel {
                 let summary = try await batchSorter.sortAndTag(
                     results: resultsToSort,
                     in: inputFolder,
-                    config: config
+                    config: config,
+                    filteredOutURLs: filteredURLsSet
                 ) { [weak vm] progress in
                     Task { @MainActor in
                         vm?.sortCompleted = progress.completed

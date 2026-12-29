@@ -12,7 +12,7 @@ struct TagTeamCLI {
         }
 
         if args.first == "--version" || args.first == "-v" {
-            print("tagteam 1.0.0")
+            print("tagteam 1.1.0")
             return
         }
 
@@ -170,7 +170,14 @@ struct TagTeamCLI {
                 config.includeAllImageFormats = true
 
             case "--skip-existing":
-                config.skipExisting = true
+                config.conflictPolicy = .skipExisting
+
+            case "--on-conflict":
+                let val = try nextValue(for: arg)
+                guard let policy = FileConflictPolicy.parse(val) else {
+                    throw CLIError.invalidValue(arg, "'\(val)'. Use skip (safe default), rename, or overwrite.")
+                }
+                config.conflictPolicy = policy
 
             case "--dry-run", "--analyze-only":
                 dryRun = true
@@ -233,6 +240,7 @@ struct TagTeamCLI {
             print("TagTeam · Local Sports Jersey Number Analyzer")
             print("  Source   : \(cmd.inputFolder.path)")
             print("  Mode     : \(cmd.dryRun ? "Analyze Only (Dry Run)" : cmd.config.fileTransferMode.displayName)")
+            print("  Conflicts: \(cmd.config.conflictPolicy.displayName)")
             print("  Routing  : \(cmd.config.multiPlayerPolicy.displayName) · prefix '\(cmd.config.sanitizedFolderPrefix)'")
             print("  Burst    : \(cmd.config.burstSyncEnabled ? String(format: "Sync On (%.1fs window)", cmd.config.burstWindowSeconds) : "Off")")
             print("  Metadata : \(cmd.config.metadataPolicy.displayName)")
@@ -247,27 +255,44 @@ struct TagTeamCLI {
             print("")
         }
 
+        // Scan without team/roster filtering so we can accurately report Matched vs Filtered Out vs Undetected
+        var scanConfig = cmd.config
+        scanConfig.rosterFilter = []
+        scanConfig.teamJerseyColors = []
+        scanConfig.multiPlayerPolicy = .allDetectedPlayers
+
         let scanStart = CFAbsoluteTimeGetCurrent()
-        let results = try await sorter.analyzeFolder(
+        let rawResults = try await sorter.analyzeFolder(
             at: cmd.inputFolder,
-            config: cmd.config,
+            config: scanConfig,
             onlyFiles: cmd.onlyFiles
         ) { progress in
             guard !cmd.quiet && !cmd.jsonOutput else { return }
-            let res = progress.latestResult
-            if let err = res.errorDescription {
+            let raw = progress.latestResult
+            let eff = BatchSorter.applyFilters(to: [raw], config: cmd.config).first ?? raw
+            if let err = raw.errorDescription {
                 fputs("  [\(progress.completed)/\(progress.total)] ERROR \(progress.currentFileName): \(err)\n", stderr)
-            } else if res.hasDetections {
-                let tags = res.detections.map { det in
+            } else if eff.hasDetections {
+                let tags = eff.detections.map { det in
                     let star = det.isPrimarySubject ? "*" : ""
                     return "#\(det.number)\(star) (\(Int(round(det.confidence * 100)))%)"
                 }.joined(separator: ", ")
                 print("  [\(progress.completed)/\(progress.total)] \(progress.currentFileName) → \(tags)")
+            } else if raw.hasDetections {
+                let dropped = raw.detections.map { "#\($0.number)" }.joined(separator: ", ")
+                print("  [\(progress.completed)/\(progress.total)] \(progress.currentFileName) → (filtered out: \(dropped))")
             } else {
-                print("  [\(progress.completed)/\(progress.total)] \(progress.currentFileName) → (undetected · \(res.detectedPlayerCount) player\(res.detectedPlayerCount == 1 ? "" : "s") scanned)")
+                print("  [\(progress.completed)/\(progress.total)] \(progress.currentFileName) → (undetected · \(raw.detectedPlayerCount) player\(raw.detectedPlayerCount == 1 ? "" : "s") scanned)")
             }
         }
         let scanDuration = CFAbsoluteTimeGetCurrent() - scanStart
+        let results = BatchSorter.applyFilters(to: rawResults, config: cmd.config)
+
+        let rawByURL = Dictionary(uniqueKeysWithValues: rawResults.map { ($0.sourceURL, $0) })
+        let filteredOutURLs = Set(results.compactMap { eff -> URL? in
+            guard !eff.hasDetections, rawByURL[eff.sourceURL]?.hasDetections == true else { return nil }
+            return eff.sourceURL
+        })
 
         if !cmd.quiet && !cmd.jsonOutput && cmd.config.burstSyncEnabled {
             let burstUpdates = results.compactMap { res -> (String, [String])? in
@@ -286,7 +311,7 @@ struct TagTeamCLI {
 
         let logContent = RunLogger.formatScanReport(
             inputFolder: cmd.inputFolder,
-            rawResults: results,
+            rawResults: rawResults,
             effectiveResults: results,
             config: cmd.config,
             totalDurationSeconds: scanDuration
@@ -307,7 +332,8 @@ struct TagTeamCLI {
         }
 
         let matchedCount = results.filter(\.hasDetections).count
-        let undetectedCount = results.count - matchedCount
+        let filteredOutCount = filteredOutURLs.count
+        let undetectedCount = results.count - matchedCount - filteredOutCount
 
         if cmd.dryRun {
             if !cmd.quiet {
@@ -318,7 +344,10 @@ struct TagTeamCLI {
                     }
                 }
                 print("")
-                print("Analysis summary: \(matchedCount)/\(results.count) photos matched (\(undetectedCount) undetected).")
+                let breakdown = filteredOutCount > 0
+                    ? "\(matchedCount) matched · \(filteredOutCount) filtered out · \(undetectedCount) undetected (of \(results.count) photos)"
+                    : "\(matchedCount) matched · \(undetectedCount) undetected (of \(results.count) photos)"
+                print("Analysis summary: \(breakdown).")
                 for num in countsByNumber.keys.sorted(by: JerseyNumberParser.compareNumbers) {
                     print("  \(cmd.config.subfolderName(for: num))/ : \(countsByNumber[num] ?? 0) photo(s)")
                 }
@@ -329,7 +358,8 @@ struct TagTeamCLI {
         let summary = try await sorter.sortAndTag(
             results: results,
             in: cmd.inputFolder,
-            config: cmd.config
+            config: cmd.config,
+            filteredOutURLs: filteredOutURLs
         )
         let sortSection = RunLogger.formatSortSection(summary: summary, config: cmd.config)
         try? RunLogger.appendSection(
@@ -340,13 +370,25 @@ struct TagTeamCLI {
 
         if !cmd.quiet {
             print("")
+            var extras: [String] = []
+            if summary.filteredOutSkippedCount > 0 {
+                extras.append("\(summary.filteredOutSkippedCount) filtered out")
+            }
+            if summary.skippedExistingFileCount > 0 {
+                extras.append("\(summary.skippedExistingFileCount) existing skipped")
+            }
+            if summary.renamedFileCount > 0 {
+                extras.append("\(summary.renamedFileCount) renamed")
+            }
+            let extraPart = extras.isEmpty ? "" : ", " + extras.joined(separator: ", ")
             print(String(
-                format: "Done in %.2fs — sorted %d photo(s) (%d file(s) across %d jersey folder(s)), %d undetected left intact, %d failed.",
+                format: "Done in %.2fs — sorted %d photo(s) (%d file(s) across %d jersey folder(s)), %d undetected left intact%@, %d failed.",
                 summary.totalDurationSeconds,
                 summary.sortedPhotoCount,
                 summary.totalFilesWritten,
                 summary.createdFolders.count,
                 summary.undetectedSkippedCount,
+                extraPart,
                 summary.failedCount
             ))
             for folder in summary.createdFolders {
@@ -383,7 +425,8 @@ struct TagTeamCLI {
               --burst-window <sec>   Max seconds between consecutive burst frames (0.3–5.0, default: 1.8)
               --save-folder-log      Also save tagteam_log.txt inside the scanned photo folder
               --all-formats          Include PNG, HEIC, and TIFF in addition to JPEG
-              --skip-existing        Skip files already present in destination jersey folder
+              --on-conflict <mode>   Existing file policy: skip (safe default), rename (_2), or overwrite
+              --skip-existing        Alias for --on-conflict skip
               --dry-run              Analyze photos and report detected numbers without moving/copying
               --json                 Output structured JSON detections
               --quiet                Suppress progress output
